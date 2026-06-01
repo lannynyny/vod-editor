@@ -5,4 +5,15 @@ __pycache__/
 *.egg-info/
 .DS_Store
 output-*.mkv
+*_Edit.mp4
+*_Merged.mp4
 postsh.*[0-9a-zA-Z][0-9a-zA-Z][0-9a-zA-Z][0-9a-zA-Z][0-9a-zA-Z][0-9a-zA-Z]
+vodedit_*
+
+# Windows build artifacts
+buildvenv/
+dist/
+build/build/
+build/Output/
+build/ffmpeg/
+build/*.ico

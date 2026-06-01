@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""
+pipeline.py — pure-Python VOD editing pipeline.
+
+Windows-first port of the old post.sh + detect_cut.py. No bash, no auto-editor — every
+stage shells ffmpeg/ffprobe directly. The four classic stages are preserved:
+
+  Step 2   per input: all-intra normalize transcode -> freeze+silence detect -> copy-cut
+           the kept segments -> concat into one edited "part"
+  Step 2.5 concat the per-input parts into one continuous timeline (reliable: parts are
+           normalized to an identical profile, so a stream-copy concat is safe; falls
+           back to a re-encode concat if a probe ever finds a mismatch)
+  Step 3   measure loudness (two-pass loudnorm)
+  Step 4   final mux: copy video, apply loudnorm + AAC audio -> single output file
+
+Also provides merge_only(): stitch already-edited files into one continuous output,
+normalizing only when their formats differ.
+
+The pipeline reports through a JobIO object (log lines, progress, cancellation, and a
+hook to register the live ffmpeg process so a queue can kill the whole tree on stop),
+so it drops straight into the Flask worker. It also runs standalone via the CLI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+from ffmpeg_locate import ffmpeg_path, ffprobe_path, has_loudnorm, pick_h264_encoder
+
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # subprocess.CREATE_NO_WINDOW
+
+
+class CancelledError(Exception):
+    """Raised when a job is cancelled mid-pipeline."""
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Settings
+# ────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Settings:
+    fps: int = 30
+    intermediate_bitrate: str = "18M"
+    intermediate_vcodec: str = ""               # "" = autodetect best H.264 encoder
+    audio_mode: str = "stereo"                  # stereo|mono_left|mono_right|mono_mix
+    audio_bitrate: str = "256k"
+    audio_sample_rate: int = 48000
+    final_video_mode: str = "copy"              # copy|reencode
+    final_crf: int = 18
+    final_preset: str = "medium"
+    # static + silence detection
+    silence_threshold: float = -45.0
+    silence_duration: float = 1.5
+    freeze_noise: float = 0.1
+    freeze_duration: float = 1.5
+    buffer_seconds: float = 0.5
+    ignore_region: str = "1780:950:300:300"     # X:Y:W:H of webcam/overlay; "" disables
+    work_parent_dir: str = ""                   # scratch root; "" = beside output
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Settings":
+        """Build from the UI's string-keyed dict (post.sh-style env names), ignoring blanks."""
+        if not d:
+            return cls()
+        g = lambda k: str(d.get(k, "")).strip()
+        s = cls()
+
+        def num(key, attr, cast):
+            v = g(key)
+            if v:
+                try:
+                    setattr(s, attr, cast(v))
+                except ValueError:
+                    pass
+
+        def txt(key, attr):
+            v = g(key)
+            if v:
+                setattr(s, attr, v)
+
+        num("FPS", "fps", int)
+        txt("INTERMEDIATE_VIDEO_BITRATE", "intermediate_bitrate")
+        txt("INTERMEDIATE_VCODEC", "intermediate_vcodec")
+        txt("AUDIO_MODE", "audio_mode")
+        txt("AUDIO_BITRATE", "audio_bitrate")
+        num("AUDIO_SAMPLE_RATE", "audio_sample_rate", int)
+        txt("FINAL_VIDEO_MODE", "final_video_mode")
+        num("FINAL_CRF", "final_crf", int)
+        txt("FINAL_PRESET", "final_preset")
+        num("SILENCE_THRESHOLD", "silence_threshold", float)
+        num("SILENCE_DURATION", "silence_duration", float)
+        num("FREEZE_NOISE", "freeze_noise", float)
+        num("FREEZE_DURATION", "freeze_duration", float)
+        num("BUFFER_SECONDS", "buffer_seconds", float)
+        # ignore region may be intentionally blank to disable
+        if "IGNORE_REGION" in d:
+            s.ignore_region = g("IGNORE_REGION")
+        txt("WORK_PARENT_DIR", "work_parent_dir")
+        return s
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Job IO: logging, progress, cancellation, process registration
+# ────────────────────────────────────────────────────────────────────────────
+@dataclass
+class JobIO:
+    log: Callable[[str], None] = lambda line: print(line, flush=True)
+    progress: Callable[[int, str], None] = lambda pct, label="": None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    on_proc: Callable[[Optional[subprocess.Popen]], None] = lambda proc: None
+
+    def cancelled(self) -> bool:
+        return self.cancel.is_set()
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Pure interval helpers (lifted from detect_cut.py — already platform-independent)
+# ────────────────────────────────────────────────────────────────────────────
+def intersect_intervals(a_list, b_list):
+    """Return segments where both lists overlap."""
+    result = []
+    for a_start, a_end in a_list:
+        for b_start, b_end in b_list:
+            lo = max(a_start, b_start)
+            hi = min(a_end, b_end)
+            if hi > lo:
+                result.append((lo, hi))
+    result.sort()
+    return result
+
+
+def merge_intervals(ivs):
+    """Merge overlapping/adjacent intervals."""
+    if not ivs:
+        return []
+    ivs = sorted(ivs)
+    merged = [ivs[0]]
+    for start, end in ivs[1:]:
+        if start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def invert_intervals(cut_ivs, duration, buffer, log=lambda *_: None):
+    """Given cut intervals, return the keep intervals, padded outward by `buffer`."""
+    if not cut_ivs:
+        return [(0.0, duration)]
+    keep = []
+    prev_end = 0.0
+    for cut_start, cut_end in cut_ivs:
+        if cut_start > prev_end:
+            keep.append((prev_end, cut_start))
+        prev_end = cut_end
+    if prev_end < duration:
+        keep.append((prev_end, duration))
+    if not keep:
+        log("[!] entire video would be cut — keeping everything.")
+        return [(0.0, duration)]
+    if buffer > 0:
+        keep = merge_intervals(
+            [(max(0.0, s - buffer), min(duration, e + buffer)) for s, e in keep]
+        )
+    return keep
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Pipeline
+# ────────────────────────────────────────────────────────────────────────────
+class Pipeline:
+    def __init__(self, settings: Settings, io: Optional[JobIO] = None):
+        self.s = settings
+        self.io = io or JobIO()
+        self.ffmpeg = ffmpeg_path()
+        self.ffprobe = ffprobe_path()
+        self.encoder = pick_h264_encoder(settings.intermediate_vcodec)
+
+    # ---- logging ----
+    def log(self, line: str):
+        self.io.log(line)
+
+    def _check_cancel(self):
+        if self.io.cancelled():
+            raise CancelledError("Job cancelled")
+
+    # ---- subprocess driver ----
+    _PROGRESS_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?")
+
+    def _run(self, cmd, step="", total_secs: float = 0.0,
+             band: Optional[tuple] = None) -> str:
+        """
+        Run an ffmpeg/ffprobe command, streaming output to the log. Returns the captured
+        non-progress output text (for parsing freeze/silence/loudnorm results).
+
+        `band`=(lo,hi) maps the encode's local 0-100% (derived from ffmpeg's time= vs
+        total_secs) into a global progress band.
+        """
+        self._check_cancel()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            creationflags=_NO_WINDOW,
+            start_new_session=(os.name != "nt"),
+        )
+        self.io.on_proc(proc)
+
+        captured: list[str] = []
+        last_pct = -1
+        pending = ""
+        stream = proc.stdout
+        try:
+            while True:
+                data = stream.read(512)
+                if not data:
+                    break
+                pending += data
+                parts = re.split(r"[\r\n]", pending)
+                pending = parts.pop()
+                for line in parts:
+                    if not line:
+                        continue
+                    m = self._PROGRESS_RE.search(line)
+                    if m and "time=" in line:
+                        # progress stat line: drive the bar, don't accumulate the spam
+                        if band and total_secs > 0:
+                            h, mm, ss, frac = m.group(1), m.group(2), m.group(3), m.group(4) or "0"
+                            secs = int(h) * 3600 + int(mm) * 60 + int(ss) + float("0." + frac)
+                            local = min(100, int(secs / total_secs * 100))
+                            gpct = int(band[0] + (band[1] - band[0]) * local / 100)
+                            if gpct > last_pct:
+                                last_pct = gpct
+                                self.io.progress(gpct, step)
+                    else:
+                        captured.append(line)
+                        if re.search(r"\berror\b|Error|ERROR|Invalid|Failed|failed|"
+                                     r"Traceback|Exception", line):
+                            self.log(line)
+        finally:
+            proc.wait()
+            self.io.on_proc(None)
+        if self.io.cancelled():
+            raise CancelledError("Job cancelled")
+        if proc.returncode != 0:
+            tail = "\n".join(captured[-25:])
+            raise RuntimeError(f"ffmpeg failed ({step}, rc={proc.returncode}):\n{tail}")
+        return "\n".join(captured)
+
+    # ---- probing ----
+    def probe_duration(self, path: str) -> float:
+        r = subprocess.run(
+            [self.ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", path],
+            capture_output=True, text=True, creationflags=_NO_WINDOW,
+        )
+        try:
+            return float(r.stdout.strip() or "0")
+        except ValueError:
+            return 0.0
+
+    def probe_video_params(self, path: str) -> dict:
+        """Return {width,height,fps,pix_fmt,vcodec,acodec,sample_rate,channels}."""
+        r = subprocess.run(
+            [self.ffprobe, "-v", "error",
+             "-show_entries",
+             "stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,"
+             "sample_rate,channels",
+             "-of", "default=nw=1", path],
+            capture_output=True, text=True, creationflags=_NO_WINDOW,
+        )
+        info: dict = {}
+        cur = None
+        for line in r.stdout.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k == "codec_type":
+                cur = v
+            elif cur == "video" and k == "width":
+                info["width"] = int(v or 0)
+            elif cur == "video" and k == "height":
+                info["height"] = int(v or 0)
+            elif cur == "video" and k == "r_frame_rate":
+                info["fps"] = v
+            elif cur == "video" and k == "pix_fmt":
+                info["pix_fmt"] = v
+            elif cur == "video" and k == "codec_name":
+                info["vcodec"] = v
+            elif cur == "audio" and k == "codec_name":
+                info["acodec"] = v
+            elif cur == "audio" and k == "sample_rate":
+                info["sample_rate"] = v
+            elif cur == "audio" and k == "channels":
+                info["channels"] = int(v or 0)
+        return info
+
+    # ---- normalization filter ----
+    def _norm_vfilter(self, target_w: int, target_h: int) -> str:
+        """Scale-to-fit + pad to a fixed canvas, lock fps + pixel format + SAR."""
+        return (
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1,fps={self.s.fps},format=yuv420p"
+        )
+
+    # ---- Step 2a: all-intra normalize transcode ----
+    def transcode_intermediate(self, in_file: str, scratch: str,
+                               target_w: int, target_h: int,
+                               band=(0, 50)) -> str:
+        """
+        Re-encode the input to an all-intra (every-frame-a-keyframe) mezzanine,
+        normalized to a canonical video+audio profile so later copy-cuts are
+        frame-accurate and every part is concat-compatible.
+        """
+        dur = self.probe_duration(in_file)
+        fd, intermediate = tempfile.mkstemp(prefix="vod_intra_", suffix=".mkv", dir=scratch)
+        os.close(fd)
+        vf = self._norm_vfilter(target_w, target_h)
+        cmd = [
+            self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
+            "-i", in_file,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", vf,
+            "-c:v", self.encoder, "-b:v", self.s.intermediate_bitrate,
+            "-g", "1",                                  # all-intra
+            "-c:a", "flac", "-ar", str(self.s.audio_sample_rate), "-ac", "2",
+            "-y", intermediate,
+        ]
+        self.log(f"[i] Normalizing + all-intra transcode "
+                 f"({self.encoder} @ {self.s.intermediate_bitrate}, "
+                 f"{target_w}x{target_h}@{self.s.fps}) …")
+        self._run(cmd, step="Transcoding", total_secs=dur, band=band)
+        return intermediate
+
+    # ---- Step 2b: detection ----
+    def detect_intervals(self, src: str, duration: float, band=(50, 80)):
+        """Single ffmpeg pass: freezedetect (+ optional region mask) and silencedetect."""
+        vf_parts = []
+        if self.s.ignore_region:
+            try:
+                x, y, w, h = self.s.ignore_region.split(":")
+                vf_parts.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black:t=fill")
+            except ValueError:
+                self.log(f"[!] Ignoring malformed IGNORE_REGION: {self.s.ignore_region}")
+        vf_parts.append(
+            f"freezedetect=noise={self.s.freeze_noise}:d={self.s.freeze_duration}"
+        )
+        cmd = [
+            self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
+            "-i", src,
+            "-vf", ",".join(vf_parts),
+            "-af", f"silencedetect=n={self.s.silence_threshold}dB:d={self.s.silence_duration}",
+            "-f", "null", "-",
+        ]
+        self.log("[i] Running static+silence analysis pass …")
+        out = self._run(cmd, step="Detecting", total_secs=duration, band=band)
+
+        freeze_starts = [float(m) for m in re.findall(r"freeze_start: (\S+)", out)]
+        freeze_ends = [float(m) for m in re.findall(r"freeze_end: (\S+)", out)]
+        while len(freeze_ends) < len(freeze_starts):
+            freeze_ends.append(duration)
+        sil_starts = [float(m) for m in re.findall(r"silence_start: (\S+)", out)]
+        sil_ends = [float(m) for m in re.findall(r"silence_end: (\S+)", out)]
+        while len(sil_ends) < len(sil_starts):
+            sil_ends.append(duration)
+        freeze_ivs = list(zip(freeze_starts, freeze_ends))
+        silence_ivs = list(zip(sil_starts, sil_ends))
+        self.log(f"[i] Freeze intervals: {len(freeze_ivs)}  "
+                 f"Silence intervals: {len(silence_ivs)}")
+        return freeze_ivs, silence_ivs
+
+    # ---- Step 2c: cut kept segments + concat into one part ----
+    def cut_and_concat(self, src: str, keep_ivs, out_file: str, scratch: str):
+        seg_dir = tempfile.mkdtemp(prefix="vod_seg_", dir=scratch)
+        seg_files = []
+        try:
+            for i, (start, end) in enumerate(keep_ivs):
+                self._check_cancel()
+                seg = os.path.join(seg_dir, f"seg_{i:04d}.mkv")
+                cmd = [
+                    self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                    "-i", src, "-c", "copy", "-avoid_negative_ts", "make_zero",
+                    "-y", seg,
+                ]
+                self._run(cmd, step="Cutting segments")
+                seg_files.append(seg)
+                if (i + 1) % 25 == 0:
+                    self.log(f"[i] Extracted {i + 1}/{len(keep_ivs)} segments")
+            concat_list = os.path.join(seg_dir, "concat.txt")
+            with open(concat_list, "w") as f:
+                for seg in seg_files:
+                    f.write(f"file '{seg}'\n")
+            cmd = [
+                self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", concat_list,
+                "-c", "copy", "-y", out_file,
+            ]
+            self._run(cmd, step="Joining segments")
+        finally:
+            for seg in seg_files:
+                _silent_remove(seg)
+            _silent_remove(os.path.join(seg_dir, "concat.txt"))
+            _silent_rmdir(seg_dir)
+
+    def edit_one_file(self, in_file: str, out_file: str, scratch: str,
+                      target_w: int, target_h: int, band=(0, 100)):
+        """Full per-input edit: normalize/all-intra -> detect -> cut -> concat one part."""
+        span = band[1] - band[0]
+        tx_band = (band[0], band[0] + int(span * 0.55))
+        det_band = (tx_band[1], band[0] + int(span * 0.9))
+        intermediate = self.transcode_intermediate(
+            in_file, scratch, target_w, target_h, band=tx_band)
+        try:
+            dur = self.probe_duration(intermediate)
+            freeze_ivs, silence_ivs = self.detect_intervals(intermediate, dur, band=det_band)
+            cut_ivs = merge_intervals(intersect_intervals(freeze_ivs, silence_ivs))
+            self.log(f"[i] Static+silent segments to cut: {len(cut_ivs)}")
+            keep_ivs = invert_intervals(cut_ivs, dur, self.s.buffer_seconds, log=self.log)
+            kept = sum(e - s for s, e in keep_ivs)
+            self.log(f"[i] Keeping {len(keep_ivs)} segment(s), ~{kept:.1f}s of footage")
+            self.cut_and_concat(intermediate, keep_ivs, out_file, scratch)
+            self.io.progress(band[1], "Edited")
+        finally:
+            _silent_remove(intermediate)
+
+    # ---- Step 2.5: concat parts (reliable) ----
+    def concat_parts(self, parts: list[str], out_file: str, scratch: str):
+        """Stream-copy concat when parts share a profile; re-encode concat otherwise."""
+        if len(parts) == 1:
+            # single part: just move/copy it forward
+            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                   "-i", parts[0], "-c", "copy", "-y", out_file]
+            self._run(cmd, step="Finalizing edit")
+            return
+        uniform = self._parts_are_uniform(parts)
+        concat_list = os.path.join(scratch, "concat_parts.txt")
+        with open(concat_list, "w") as f:
+            for p in parts:
+                f.write(f"file '{p}'\n")
+        if uniform:
+            self.log("[i] Concatenating edited parts (stream copy) …")
+            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                   "-f", "concat", "-safe", "0", "-i", concat_list,
+                   "-c", "copy", "-y", out_file]
+        else:
+            self.log("[!] Parts differ in format — re-encoding concat for a clean join …")
+            n = len(parts)
+            inputs = []
+            for p in parts:
+                inputs += ["-i", p]
+            streams = "".join(f"[{i}:v:0][{i}:a:0]" for i in range(n))
+            filt = f"{streams}concat=n={n}:v=1:a=1[v][a]"
+            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "info", "-stats",
+                   *inputs, "-filter_complex", filt,
+                   "-map", "[v]", "-map", "[a]",
+                   "-c:v", self.encoder, "-b:v", self.s.intermediate_bitrate,
+                   "-c:a", "flac", "-ar", str(self.s.audio_sample_rate),
+                   "-y", out_file]
+        self._run(cmd, step="Concatenating parts")
+        _silent_remove(concat_list)
+
+    def _parts_are_uniform(self, parts: list[str]) -> bool:
+        keys = ("width", "height", "fps", "pix_fmt", "vcodec", "acodec",
+                "sample_rate", "channels")
+        first = None
+        for p in parts:
+            info = {k: self.probe_video_params(p).get(k) for k in keys}
+            if first is None:
+                first = info
+            elif info != first:
+                return False
+        return True
+
+    # ---- Step 3: measure loudness ----
+    def _pre_audio_filter(self) -> str:
+        return {
+            "stereo": "",
+            "mono_left": "pan=mono|c0=FL",
+            "mono_right": "pan=mono|c0=FR",
+            "mono_mix": "pan=mono|c0=0.5*FL+0.5*FR",
+        }.get(self.s.audio_mode, "")
+
+    def measure_loudness(self, src: str, band=(80, 90)) -> Optional[dict]:
+        core = "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=summary"
+        pre = self._pre_audio_filter()
+        af = f"{pre},{core}" if pre else core
+        dur = self.probe_duration(src)
+        cmd = [self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
+               "-i", src, "-map", "0:a:0?", "-vn", "-sn", "-dn",
+               "-af", af, "-f", "null", "-"]
+        self.log("[i] Measuring loudness …")
+        out = self._run(cmd, step="Measuring loudness", total_secs=dur, band=band)
+
+        def grab(label):
+            m = re.search(rf"{label}:\s*(\S+)", out)
+            return m.group(1) if m else None
+
+        vals = {
+            "measured_I": grab("Input Integrated"),
+            "measured_TP": grab("Input True Peak"),
+            "measured_LRA": grab("Input LRA"),
+            "measured_thresh": grab("Input Threshold"),
+            "offset": grab("Target Offset"),
+        }
+        bad = {"-inf", "inf", "+inf", "nan", "NaN", "NAN", None}
+        if any(v in bad for v in vals.values()):
+            self.log("[!] Loudness measurement incomplete — using one-pass loudnorm.")
+            return None
+        self.log(f"[i] Measured I={vals['measured_I']} TP={vals['measured_TP']} "
+                 f"LRA={vals['measured_LRA']}")
+        return vals
+
+    # ---- Step 4: final output ----
+    def final_mux(self, src: str, out_file: str, loud: Optional[dict], band=(90, 100)):
+        pre = self._pre_audio_filter()
+        if loud:
+            core = ("loudnorm=I=-16:TP=-1.5:LRA=11:"
+                    f"measured_I={loud['measured_I']}:measured_TP={loud['measured_TP']}:"
+                    f"measured_LRA={loud['measured_LRA']}:"
+                    f"measured_thresh={loud['measured_thresh']}:offset={loud['offset']}")
+        else:
+            core = "loudnorm=I=-16:TP=-1.5:LRA=11"
+        af = f"{pre},{core}" if pre else core
+        dur = self.probe_duration(src)
+
+        cmd = [self.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
+               "-i", src, "-map", "0:v:0", "-map", "0:a:0?"]
+        if self.s.final_video_mode == "reencode":
+            cmd += ["-fps_mode", "cfr", "-r", str(self.s.fps),
+                    "-c:v", "libx264", "-crf", str(self.s.final_crf),
+                    "-preset", self.s.final_preset, "-profile:v", "high",
+                    "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-c:v", "copy"]
+        cmd += ["-af", af, "-c:a", "aac", "-b:a", self.s.audio_bitrate,
+                "-ar", str(self.s.audio_sample_rate)]
+        if self.s.audio_mode != "stereo":
+            cmd += ["-ac", "1"]
+        cmd += [out_file]
+        self.log(f"[i] Final output (video {self.s.final_video_mode}, AAC + loudnorm) …")
+        self._run(cmd, step="Final output", total_secs=dur, band=band)
+
+    # ---- orchestration ----
+    def process(self, inputs: list[str], out_file: str) -> str:
+        """Full edit+master pipeline for one or more inputs -> single output file."""
+        if not has_loudnorm():
+            raise RuntimeError("This ffmpeg build lacks the loudnorm filter.")
+        scratch = self._make_scratch(out_file)
+        try:
+            # Canonical profile derived from the first input (the dominant recording format)
+            p0 = self.probe_video_params(inputs[0])
+            tw, th = p0.get("width") or 1920, p0.get("height") or 1080
+            self.log(f"[i] Canonical profile: {tw}x{th}@{self.s.fps}, "
+                     f"encoder={self.encoder}")
+
+            n = len(inputs)
+            parts = []
+            edit_band_total = 75  # 0..75% is per-file editing
+            for idx, in_file in enumerate(inputs):
+                self._check_cancel()
+                lo = int(edit_band_total * idx / n)
+                hi = int(edit_band_total * (idx + 1) / n)
+                self.log(f"####### Editing [{idx + 1}/{n}] {os.path.basename(in_file)}")
+                part = os.path.join(scratch, f"part{idx:02d}.mkv")
+                self.edit_one_file(in_file, part, scratch, tw, th, band=(lo, hi))
+                parts.append(part)
+
+            self._check_cancel()
+            self.log("####### Concatenating edited parts …")
+            edited = os.path.join(scratch, "edited_combined.mkv")
+            self.concat_parts(parts, edited, scratch)
+            self.io.progress(80, "Concatenated")
+            for p in parts:
+                _silent_remove(p)
+
+            loud = self.measure_loudness(edited, band=(80, 90))
+            self._check_cancel()
+            self.final_mux(edited, out_file, loud, band=(90, 100))
+            _silent_remove(edited)
+
+            self.io.progress(100, "Complete")
+            self.log(f"Processing complete. Final file saved as: {out_file}")
+            return out_file
+        finally:
+            _silent_rmdir(scratch)
+
+    def merge_only(self, inputs: list[str], out_file: str,
+                   normalize_loudness: bool = False) -> str:
+        """Stitch already-edited files into one continuous output (no cutting)."""
+        scratch = self._make_scratch(out_file)
+        try:
+            self.log(f"####### Merge-only: stitching {len(inputs)} file(s) …")
+            uniform = self._parts_are_uniform(inputs)
+            target = out_file if not normalize_loudness else os.path.join(scratch, "merged.mkv")
+            if uniform:
+                concat_list = os.path.join(scratch, "merge.txt")
+                with open(concat_list, "w") as f:
+                    for p in inputs:
+                        f.write(f"file '{os.path.abspath(p)}'\n")
+                self.log("[i] Inputs share a profile — stream-copy concat.")
+                self._run([self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                           "-f", "concat", "-safe", "0", "-i", concat_list,
+                           "-c", "copy", "-y", target], step="Merging")
+            else:
+                # normalize each to a common profile, then concat
+                p0 = self.probe_video_params(inputs[0])
+                tw, th = p0.get("width") or 1920, p0.get("height") or 1080
+                self.log(f"[!] Inputs differ — normalizing to {tw}x{th}@{self.s.fps} "
+                         f"before merge.")
+                norm_parts = []
+                for idx, p in enumerate(inputs):
+                    lo, hi = int(90 * idx / len(inputs)), int(90 * (idx + 1) / len(inputs))
+                    np_ = self.transcode_intermediate(p, scratch, tw, th, band=(lo, hi))
+                    norm_parts.append(np_)
+                self.concat_parts(norm_parts, target, scratch)
+                for np_ in norm_parts:
+                    _silent_remove(np_)
+            if normalize_loudness:
+                loud = self.measure_loudness(target, band=(90, 95))
+                self.final_mux(target, out_file, loud, band=(95, 100))
+                _silent_remove(target)
+            self.io.progress(100, "Complete")
+            self.log(f"Processing complete. Final file saved as: {out_file}")
+            return out_file
+        finally:
+            _silent_rmdir(scratch)
+
+    def _make_scratch(self, out_file: str) -> str:
+        parent = (self.s.work_parent_dir or os.path.dirname(os.path.abspath(out_file))
+                  or tempfile.gettempdir())
+        os.makedirs(parent, exist_ok=True)
+        return tempfile.mkdtemp(prefix="vodedit_", dir=parent)
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# small fs helpers
+# ────────────────────────────────────────────────────────────────────────────
+def _silent_remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _silent_rmdir(path):
+    try:
+        import shutil
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def default_output_for(first_input: str, ext: str = "mp4") -> str:
+    p = Path(first_input)
+    return str(p.with_name(f"{p.stem}_Edit.{ext}"))
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# CLI
+# ────────────────────────────────────────────────────────────────────────────
+def _build_argparser():
+    ap = argparse.ArgumentParser(description="Edit + master MTGO VODs (pure-Python pipeline)")
+    ap.add_argument("inputs", nargs="+", help="Input video file(s)")
+    ap.add_argument("-o", "--output", default="", help="Output path (default: <first>_Edit.mp4)")
+    ap.add_argument("--merge-only", action="store_true",
+                    help="Just stitch the inputs into one file (no cutting)")
+    ap.add_argument("--merge-loudnorm", action="store_true",
+                    help="With --merge-only, also re-normalize loudness")
+    ap.add_argument("--silence-threshold", type=float)
+    ap.add_argument("--silence-duration", type=float)
+    ap.add_argument("--freeze-noise", type=float)
+    ap.add_argument("--freeze-duration", type=float)
+    ap.add_argument("--buffer", type=float, dest="buffer_seconds")
+    ap.add_argument("--ignore-region")
+    ap.add_argument("--fps", type=int)
+    ap.add_argument("--vbitrate", dest="intermediate_bitrate")
+    ap.add_argument("--vcodec", dest="intermediate_vcodec")
+    ap.add_argument("--audio-mode")
+    ap.add_argument("--work-dir", dest="work_parent_dir")
+    return ap
+
+
+def main(argv=None):
+    args = _build_argparser().parse_args(argv)
+    s = Settings()
+    for attr in ("silence_threshold", "silence_duration", "freeze_noise",
+                 "freeze_duration", "buffer_seconds", "ignore_region", "fps",
+                 "intermediate_bitrate", "intermediate_vcodec", "audio_mode",
+                 "work_parent_dir"):
+        v = getattr(args, attr, None)
+        if v is not None:
+            setattr(s, attr, v)
+    out = args.output or default_output_for(args.inputs[0])
+    pipe = Pipeline(s)
+    if args.merge_only:
+        pipe.merge_only(args.inputs, out, normalize_loudness=args.merge_loudnorm)
+    else:
+        pipe.process(args.inputs, out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CancelledError:
+        print("[i] Cancelled.", flush=True)
+        sys.exit(130)
+    except Exception as exc:  # surface a clean error for the CLI
+        print(f"[!] Error: {exc}", flush=True)
+        sys.exit(1)
