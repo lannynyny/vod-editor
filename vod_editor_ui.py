@@ -13,11 +13,11 @@ SSE, and process-tree cancellation.
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
 import uuid
-import webbrowser
 from collections import deque
 from pathlib import Path
 from queue import Queue
@@ -29,6 +29,7 @@ except ImportError:
     sys.exit(1)
 
 import platform_win as platform
+from ffmpeg_locate import ffmpeg_path, ffprobe_path
 from pipeline import (CancelledError, JobIO, Pipeline, Settings,
                       default_output_for)
 
@@ -223,6 +224,11 @@ def pick_files():
     return jsonify(platform.pick_files())
 
 
+@app.route("/pick-folder", methods=["POST"])
+def pick_folder():
+    return jsonify(platform.pick_folder())
+
+
 @app.route("/run", methods=["POST"])
 def run_process():
     data = request.get_json(force=True) or {}
@@ -230,7 +236,9 @@ def run_process():
     err = _validate_inputs(file_paths)
     if err:
         return jsonify({"error": err}), 400
-    settings = Settings.from_dict(data.get("settings", {}))
+    raw_settings = data.get("settings", {})
+    _save_settings(raw_settings)
+    settings = Settings.from_dict(raw_settings)
     output = default_output_for(file_paths[0])
     job = Job("process", file_paths, output, settings)
     return jsonify({"job_id": JOBS.submit(job)})
@@ -243,7 +251,9 @@ def run_merge():
     err = _validate_inputs(file_paths)
     if err:
         return jsonify({"error": err}), 400
-    settings = Settings.from_dict(data.get("settings", {}))
+    raw_settings = data.get("settings", {})
+    _save_settings(raw_settings)
+    settings = Settings.from_dict(raw_settings)
     output = _merge_output_path(file_paths[0])
     job = Job("merge", file_paths, output, settings,
               merge_loudnorm=bool(data.get("merge_loudnorm", False)))
@@ -266,6 +276,104 @@ def reveal():
     path = (request.get_json(force=True) or {}).get("path", "")
     platform.reveal(path)
     return jsonify({"ok": True})
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Settings persistence
+# ════════════════════════════════════════════════════════════════════════════
+def _settings_path() -> Path:
+    appdata = os.environ.get("APPDATA", "")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return base / "VOD Editor" / "settings.json"
+
+
+def _load_saved_settings() -> dict:
+    p = _settings_path()
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_settings(settings_dict: dict):
+    p = _settings_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(settings_dict, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
+@app.route("/settings")
+def get_settings():
+    return jsonify(_load_saved_settings())
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Frame extractor (for ignore-region picker)
+# ════════════════════════════════════════════════════════════════════════════
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+@app.route("/frame")
+def frame():
+    path = request.args.get("path", "").strip()
+    if not path or not os.path.isfile(path):
+        return jsonify({"error": "file not found"}), 400
+
+    # Get original video dimensions via ffprobe
+    video_w, video_h = 1920, 1080
+    try:
+        probe = subprocess.run(
+            [ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_NO_WINDOW,
+        )
+        parts = probe.stdout.strip().split(",")
+        if len(parts) >= 2:
+            video_w, video_h = int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+
+    # Extract a single frame as PNG via ffmpeg (write to temp file — avoids pipe quirks on Windows)
+    import tempfile
+    fd, tmp_png = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    last_stderr = ""
+    try:
+        for seek in ("3", "1", "0"):          # fall back to earlier timestamps if needed
+            result = subprocess.run(
+                [ffmpeg_path(), "-y", "-ss", seek, "-i", path, "-vframes", "1",
+                 "-vf", "scale=1280:-2",      # -2 keeps aspect ratio with even dimensions
+                 tmp_png],
+                capture_output=True, timeout=30,
+                creationflags=_NO_WINDOW,
+            )
+            last_stderr = result.stderr.decode("utf-8", errors="replace")
+            if result.returncode == 0 and os.path.getsize(tmp_png) > 0:
+                break
+        else:
+            app.logger.error("ffmpeg frame extract failed:\n%s", last_stderr)
+            return jsonify({"error": "ffmpeg failed", "detail": last_stderr[-1200:]}), 500
+
+        with open(tmp_png, "rb") as fh:
+            png_data = fh.read()
+        resp = Response(png_data, mimetype="image/png")
+        resp.headers["X-Video-Width"] = str(video_w)
+        resp.headers["X-Video-Height"] = str(video_h)
+        resp.headers["Access-Control-Expose-Headers"] = "X-Video-Width, X-Video-Height"
+        return resp
+    except Exception as exc:
+        app.logger.exception("frame endpoint exception")
+        return jsonify({"error": str(exc)}), 500
+    finally:
+        try:
+            os.unlink(tmp_png)
+        except OSError:
+            pass
 
 
 @app.route("/stream/<job_id>")
@@ -317,9 +425,13 @@ HTML = """<!DOCTYPE html>
 <title>VOD Editor</title>
 <style>
 :root {
-  --bg:#0a0a14; --surf:#111122; --surf2:#191930; --border:#252548;
-  --purple:#7c3aed; --purple2:#a78bfa; --gold:#c9a227; --cyan:#22d3ee;
-  --green:#10b981; --red:#f87171; --text:#e2e8f0; --muted:#94a3b8; --dim:#475569;
+  /* Base: dark aged parchment / leather */
+  --bg:#0d0900; --surf:#1c1408; --surf2:#271c0b; --border:#3e2c10;
+  /* MTG five-color accents — Blue (primary), Gold/White, Cyan, Green, Red */
+  --purple:#1a69b0; --purple2:#5a9fd4; --gold:#c8a830; --cyan:#2ab4cc;
+  --green:#28924a; --red:#c83c2c;
+  /* Warm parchment text */
+  --text:#e8d9b4; --muted:#9c8060; --dim:#6a5030;
 }
 * { box-sizing:border-box; margin:0; padding:0; }
 body { background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; min-height:100vh; }
@@ -338,7 +450,7 @@ select.inp { cursor:pointer; }
 
 .btn-run { background:var(--purple); color:#fff; border:none; border-radius:10px; padding:12px 20px;
            font-size:14px; font-weight:600; cursor:pointer; transition:background .15s, transform .08s; flex:1; }
-.btn-run:hover:not(:disabled) { background:#6d28d9; }
+.btn-run:hover:not(:disabled) { background:#154e90; }
 .btn-run:active:not(:disabled) { transform:scale(.97); }
 .btn-run:disabled { background:var(--surf2); color:var(--dim); cursor:not-allowed; }
 
@@ -352,11 +464,11 @@ select.inp { cursor:pointer; }
 .file-row { background:var(--surf2); border:1px solid var(--border); border-radius:9px; padding:9px 12px;
             display:flex; align-items:center; gap:10px; transition:border-color .12s; }
 .file-row:hover { border-color:var(--purple2); }
-.file-row.drag-over { border-color:var(--purple); background:#1a1042; }
+.file-row.drag-over { border-color:var(--purple); background:#081828; }
 .file-row.dragging { opacity:.4; }
 
 #log { font-family:"SF Mono","Menlo","Consolas","Fira Code",monospace; font-size:11.5px; line-height:1.65;
-       background:#050510; border:1px solid var(--border); border-radius:12px; padding:14px 16px;
+       background:#060400; border:1px solid var(--border); border-radius:12px; padding:14px 16px;
        overflow-y:auto; height:560px; }
 .l-step{color:var(--purple2);font-weight:600;} .l-info{color:var(--muted);} .l-warn{color:var(--gold);}
 .l-err{color:var(--red);} .l-prog{color:var(--cyan);} .l-ok{color:var(--green);} .l-def{color:#7a859a;}
@@ -366,9 +478,9 @@ select.inp { cursor:pointer; }
 
 .badge { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:20px; font-size:10.5px; font-weight:500; }
 .b-queued{background:var(--surf2);color:var(--muted);border:1px solid var(--border);}
-.b-running{background:#180a36;color:var(--purple2);border:1px solid var(--purple);}
-.b-done{background:#031a0e;color:var(--green);border:1px solid #065f46;}
-.b-failed{background:#200808;color:var(--red);border:1px solid #7f1d1d;}
+.b-running{background:#081828;color:var(--purple2);border:1px solid var(--purple);}
+.b-done{background:#031a08;color:var(--green);border:1px solid #145228;}
+.b-failed{background:#1a0605;color:var(--red);border:1px solid #6b1410;}
 .b-cancelled{background:var(--surf2);color:var(--muted);border:1px solid var(--border);}
 .b-idle{background:var(--surf2);color:var(--dim);border:1px solid var(--border);}
 
@@ -381,7 +493,7 @@ select.inp { cursor:pointer; }
 
 .job-row { border:1px solid var(--border); border-radius:9px; padding:9px 11px; cursor:pointer; transition:border-color .12s; }
 .job-row:hover { border-color:var(--purple2); }
-.job-row.active { border-color:var(--purple); background:#150e30; }
+.job-row.active { border-color:var(--purple); background:#081828; }
 .seg-toggle { display:flex; gap:0; background:var(--surf2); border:1px solid var(--border); border-radius:9px; padding:3px; }
 .seg-toggle button { flex:1; border:none; background:none; color:var(--muted); font-size:12px; font-weight:600;
                      padding:7px; border-radius:6px; cursor:pointer; transition:.12s; }
@@ -390,9 +502,9 @@ select.inp { cursor:pointer; }
 </head>
 <body>
 
-<header style="border-bottom:1px solid var(--border);background:#07070f;padding:13px 22px;">
+<header style="border-bottom:1px solid var(--border);background:#080500;padding:13px 22px;">
   <div style="max-width:1180px;margin:auto;display:flex;align-items:center;gap:12px;">
-    <div style="width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#7c3aed,#4338ca);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0;">▶</div>
+    <div style="width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#1a69b0,#5c2a8e);display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0;">▶</div>
     <div>
       <div style="font-weight:700;font-size:15px;">VOD Editor</div>
       <div style="font-size:11px;color:var(--dim);">MTGO Video Processor for YouTube</div>
@@ -438,7 +550,6 @@ select.inp { cursor:pointer; }
       <div id="settings-panel" style="display:none;padding:0 16px 16px;border-top:1px solid var(--border);">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px;">
           <div><label class="lbl">FPS</label><input id="s-fps" class="inp" type="number" value="30" min="24" max="120"></div>
-          <div><label class="lbl">Video Bitrate</label><input id="s-vbitrate" class="inp" type="text" value="18M"></div>
           <div><label class="lbl">Audio Mode</label>
             <select id="s-audio-mode" class="inp">
               <option value="stereo">Stereo</option>
@@ -452,29 +563,59 @@ select.inp { cursor:pointer; }
               <option value="copy">Copy (fast)</option>
               <option value="reencode">Re-encode (slow)</option>
             </select></div>
-          <div><label class="lbl">Encoder</label>
-            <select id="s-vcodec" class="inp">
-              <option value="">Auto-detect (recommended)</option>
-              <option value="h264_nvenc">NVIDIA NVENC</option>
-              <option value="h264_qsv">Intel QuickSync</option>
-              <option value="h264_amf">AMD AMF</option>
-              <option value="libx264">CPU (libx264)</option>
-            </select></div>
         </div>
         <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
           <div style="font-size:10px;color:var(--purple2);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;">Static + Silence Detection</div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-            <div><label class="lbl">Silence Threshold (dB)</label><input id="s-sil-threshold" class="inp" type="text" value="-45"></div>
-            <div><label class="lbl">Silence Min Duration (s)</label><input id="s-sil-duration" class="inp" type="text" value="1.5"></div>
-            <div><label class="lbl">Freeze Sensitivity</label><input id="s-freeze-noise" class="inp" type="text" value="0.1"></div>
-            <div><label class="lbl">Freeze Min Duration (s)</label><input id="s-freeze-duration" class="inp" type="text" value="1.5"></div>
-            <div><label class="lbl">Buffer / Padding (s)</label><input id="s-buffer" class="inp" type="text" value="0.5"></div>
-            <div><label class="lbl">Ignore Region (X:Y:W:H)</label><input id="s-ignore-region" class="inp" type="text" value="1780:950:300:300" placeholder="blank to disable"></div>
+            <div>
+              <label class="lbl">Silence Threshold (dB)
+                <span class="info-tip" data-tip="Audio level below which the track is considered silent. –45 dB catches very quiet gaps. Raise toward –30 dB if soft music or ambient noise is being incorrectly cut.">i</span>
+              </label>
+              <input id="s-sil-threshold" class="inp" type="text" value="-45">
+            </div>
+            <div>
+              <label class="lbl">Silence Min Duration (s)
+                <span class="info-tip" data-tip="A quiet stretch must last at least this many seconds before it is removed. Shorter values trim brief pauses; longer values only cut extended dead air.">i</span>
+              </label>
+              <input id="s-sil-duration" class="inp" type="text" value="1.0">
+            </div>
+            <div>
+              <label class="lbl">Freeze Sensitivity
+                <span class="info-tip" data-tip="How much the image must change frame-to-frame to be considered moving. Lower = stricter. 0.01 catches near-still frames like loading screens. Raise if slow camera movement is being incorrectly cut.">i</span>
+              </label>
+              <input id="s-freeze-noise" class="inp" type="text" value="0.01">
+            </div>
+            <div>
+              <label class="lbl">Freeze Min Duration (s)
+                <span class="info-tip" data-tip="Frozen or static video must persist for at least this many seconds before it is removed.">i</span>
+              </label>
+              <input id="s-freeze-duration" class="inp" type="text" value="1.0">
+            </div>
+            <div>
+              <label class="lbl">Buffer / Padding (s)
+                <span class="info-tip" data-tip="Extra seconds kept on each side of every cut point. Prevents hard edits mid-word or mid-action. Increase if cuts feel too abrupt.">i</span>
+              </label>
+              <input id="s-buffer" class="inp" type="text" value="1.0">
+            </div>
+            <div>
+              <label class="lbl">Ignore Region (X:Y:W:H)
+                <span class="info-tip" data-tip="Area blacked out before freeze detection — use for a webcam or HUD overlay that stays still during gameplay. Use the 🎯 button to draw it visually.">i</span>
+              </label>
+              <div style="display:flex;gap:6px;">
+                <input id="s-ignore-region" class="inp" type="text" value="1780:950:300:300" placeholder="blank to disable" style="flex:1;">
+                <button id="picker-btn" class="btn-ghost" onclick="openRegionPicker()" title="Draw region on first video frame" style="padding:5px 10px;flex-shrink:0;">🎯</button>
+              </div>
+            </div>
           </div>
         </div>
         <div style="margin-top:10px;">
-          <label class="lbl">Temp Work Directory (blank = auto)</label>
-          <input id="s-work-dir" class="inp" type="text" placeholder="D:\\fast-scratch (optional)">
+          <label class="lbl">Temp Work Directory
+            <span class="info-tip" data-tip="Where temporary files are written during processing. Leave blank to use the same folder as the output. Set to a fast drive (e.g. an NVMe SSD) to speed up encoding.">i</span>
+          </label>
+          <div style="display:flex;gap:6px;">
+            <input id="s-work-dir" class="inp" type="text" placeholder="blank = same folder as output" style="flex:1;">
+            <button class="btn-ghost" onclick="pickFolder()" style="padding:5px 12px;flex-shrink:0;">Browse…</button>
+          </div>
         </div>
         <div id="merge-loud-wrap" style="margin-top:12px;display:none;">
           <label style="display:flex;align-items:center;gap:7px;cursor:pointer;font-size:12px;color:var(--muted);">
@@ -517,7 +658,39 @@ select.inp { cursor:pointer; }
   </div>
 </div>
 
-<style>.lbl{display:block;font-size:11px;color:var(--dim);margin-bottom:4px;}</style>
+<style>
+.lbl{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--dim);margin-bottom:4px;}
+.info-tip{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;
+  border-radius:50%;background:var(--border);color:var(--muted);font-size:8px;font-weight:700;
+  cursor:default;position:relative;flex-shrink:0;user-select:none;}
+.info-tip::after{content:attr(data-tip);position:absolute;bottom:calc(100% + 7px);left:50%;
+  transform:translateX(-50%);background:var(--surf);border:1px solid var(--border);
+  color:var(--text);font-size:11px;line-height:1.55;padding:8px 11px;border-radius:8px;
+  width:250px;text-align:left;white-space:normal;opacity:0;pointer-events:none;
+  transition:opacity .15s;z-index:300;font-weight:400;text-transform:none;letter-spacing:normal;}
+.info-tip:hover::after{opacity:1;}
+</style>
+
+<!-- Region picker modal -->
+<div id="region-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:1000;align-items:center;justify-content:center;">
+  <div style="background:var(--surf);border:1px solid var(--border);border-radius:14px;padding:20px;max-width:90vw;max-height:90vh;display:flex;flex-direction:column;gap:12px;">
+    <div style="display:flex;align-items:center;gap:12px;">
+      <span style="font-weight:600;font-size:14px;">Draw Ignore Region</span>
+      <span style="font-size:11px;color:var(--dim);">Drag to mark the area to exclude from freeze detection (webcam, overlay, etc.)</span>
+      <button class="btn-ghost" onclick="closeRegionPicker()" style="margin-left:auto;padding:4px 10px;">✕</button>
+    </div>
+    <div id="region-loading" style="color:var(--muted);font-size:13px;text-align:center;padding:20px;">Extracting frame…</div>
+    <div id="region-frame-wrap" style="display:none;position:relative;cursor:crosshair;user-select:none;line-height:0;">
+      <img id="region-img" style="display:block;max-width:80vw;max-height:65vh;" draggable="false">
+      <canvas id="region-canvas" style="position:absolute;top:0;left:0;cursor:crosshair;"></canvas>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;justify-content:flex-end;">
+      <span id="region-coords" style="flex:1;font-size:11px;color:var(--dim);font-family:monospace;"></span>
+      <button class="btn-ghost" onclick="closeRegionPicker()">Cancel</button>
+      <button class="btn-run" id="region-apply-btn" onclick="applyRegion()" disabled style="flex:none;padding:8px 20px;">Apply</button>
+    </div>
+  </div>
+</div>
 
 <script>
 // ── State ───────────────────────────────────────────────────────────────────
@@ -596,9 +769,9 @@ function toggleSettings() {
 }
 function getSettings() {
   return {
-    FPS: val('s-fps'), INTERMEDIATE_VIDEO_BITRATE: val('s-vbitrate'),
+    FPS: val('s-fps'),
     AUDIO_MODE: val('s-audio-mode'), AUDIO_BITRATE: val('s-abitrate'),
-    FINAL_VIDEO_MODE: val('s-final-mode'), INTERMEDIATE_VCODEC: val('s-vcodec'),
+    FINAL_VIDEO_MODE: val('s-final-mode'),
     SILENCE_THRESHOLD: val('s-sil-threshold'), SILENCE_DURATION: val('s-sil-duration'),
     FREEZE_NOISE: val('s-freeze-noise'), FREEZE_DURATION: val('s-freeze-duration'),
     BUFFER_SECONDS: val('s-buffer'), IGNORE_REGION: val('s-ignore-region'),
@@ -606,6 +779,150 @@ function getSettings() {
   };
 }
 const val = id => document.getElementById(id).value;
+
+// ── Settings persistence ──────────────────────────────────────────────────────
+const SETTINGS_FIELDS = {
+  FPS: 's-fps', AUDIO_MODE: 's-audio-mode', AUDIO_BITRATE: 's-abitrate',
+  FINAL_VIDEO_MODE: 's-final-mode', SILENCE_THRESHOLD: 's-sil-threshold',
+  SILENCE_DURATION: 's-sil-duration', FREEZE_NOISE: 's-freeze-noise',
+  FREEZE_DURATION: 's-freeze-duration', BUFFER_SECONDS: 's-buffer',
+  IGNORE_REGION: 's-ignore-region', WORK_PARENT_DIR: 's-work-dir',
+};
+async function loadSavedSettings() {
+  try {
+    const saved = await (await fetch('/settings')).json();
+    for (const [key, elId] of Object.entries(SETTINGS_FIELDS)) {
+      const v = saved[key];
+      if (v !== undefined && v !== null && String(v) !== '') {
+        const el = document.getElementById(elId);
+        if (el) el.value = String(v);
+      }
+    }
+  } catch(e) {}
+}
+
+// ── Folder picker (work dir) ──────────────────────────────────────────────────
+async function pickFolder() {
+  const d = await (await fetch('/pick-folder', { method:'POST' })).json();
+  if (d.path) document.getElementById('s-work-dir').value = d.path;
+}
+
+// ── Region picker ─────────────────────────────────────────────────────────────
+let regionVideoW = 1920, regionVideoH = 1080;
+let regionRect = null, regionDragging = false, regionStart = null;
+
+async function openRegionPicker() {
+  if (!files.length) { alert('Add a video file first, then pick the ignore region.'); return; }
+  const modal = document.getElementById('region-modal');
+  const loading = document.getElementById('region-loading');
+  const wrap = document.getElementById('region-frame-wrap');
+  modal.style.display = 'flex';
+  loading.style.display = '';
+  wrap.style.display = 'none';
+  regionRect = null;
+  document.getElementById('region-apply-btn').disabled = true;
+  document.getElementById('region-coords').textContent = '';
+
+  try {
+    const resp = await fetch('/frame?path=' + encodeURIComponent(files[0].path));
+    if (!resp.ok) {
+      let msg = 'Could not extract frame from video.';
+      try { const j = await resp.json(); msg += '\\n\\n' + (j.detail || j.error || ''); } catch(e) {}
+      alert(msg); closeRegionPicker(); return;
+    }
+    regionVideoW = parseInt(resp.headers.get('X-Video-Width') || '1920');
+    regionVideoH = parseInt(resp.headers.get('X-Video-Height') || '1080');
+    const blob = await resp.blob();
+    const img = document.getElementById('region-img');
+    img.onload = () => {
+      const canvas = document.getElementById('region-canvas');
+      // Use natural (pixel) dimensions as the drawing surface so coords are
+      // always valid regardless of how large the image is displayed on screen.
+      canvas.width  = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      canvas.style.width  = '100%';
+      canvas.style.height = '100%';
+      loading.style.display = 'none';
+      wrap.style.display = '';
+    };
+    img.src = URL.createObjectURL(blob);
+  } catch(e) { alert('Error: ' + e); closeRegionPicker(); }
+}
+
+function closeRegionPicker() {
+  document.getElementById('region-modal').style.display = 'none';
+}
+
+function applyRegion() {
+  if (!regionRect) return;
+  const canvas = document.getElementById('region-canvas');
+  // regionRect is already in canvas-pixel space (naturalWidth × naturalHeight).
+  // Scale to original video dimensions.
+  const sx = regionVideoW / canvas.width, sy = regionVideoH / canvas.height;
+  const x = Math.round(regionRect.x * sx), y = Math.round(regionRect.y * sy);
+  const w = Math.round(regionRect.w * sx), h = Math.round(regionRect.h * sy);
+  document.getElementById('s-ignore-region').value = `${x}:${y}:${w}:${h}`;
+  closeRegionPicker();
+}
+
+(function setupRegionCanvas() {
+  const canvas = document.getElementById('region-canvas');
+  const ctx = canvas.getContext('2d');
+
+  // Convert any mouse event to canvas pixel coordinates.
+  // Clamps to canvas bounds so dragging outside still works,
+  // and snaps to the exact edge within the last SNAP_DIST pixels.
+  const SNAP_DIST = 30; // canvas pixels — snap zone near each edge
+  function pos(e) {
+    const r = canvas.getBoundingClientRect();
+    let x = (e.clientX - r.left) * canvas.width  / r.width;
+    let y = (e.clientY - r.top)  * canvas.height / r.height;
+    // Clamp to canvas bounds
+    x = Math.max(0, Math.min(canvas.width,  x));
+    y = Math.max(0, Math.min(canvas.height, y));
+    // Snap to edges
+    if (x < SNAP_DIST)                    x = 0;
+    if (x > canvas.width  - SNAP_DIST)    x = canvas.width;
+    if (y < SNAP_DIST)                    y = 0;
+    if (y > canvas.height - SNAP_DIST)    y = canvas.height;
+    return { x, y };
+  }
+  function drawRect(rect) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'rgba(248,113,113,0.18)';
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.strokeStyle = '#f87171';
+    ctx.lineWidth = Math.max(2, canvas.width / 640);
+    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+  }
+  function updateCoords(rect) {
+    const sx = regionVideoW / canvas.width, sy = regionVideoH / canvas.height;
+    document.getElementById('region-coords').textContent =
+      `${Math.round(rect.x*sx)}:${Math.round(rect.y*sy)}:${Math.round(rect.w*sx)}:${Math.round(rect.h*sy)}`;
+  }
+
+  canvas.addEventListener('mousedown', e => {
+    e.preventDefault();
+    regionStart = pos(e); regionDragging = true; regionRect = null;
+    document.getElementById('region-apply-btn').disabled = true;
+    document.getElementById('region-coords').textContent = '';
+  });
+
+  // Track on document so dragging outside the canvas still updates the rect
+  document.addEventListener('mousemove', e => {
+    if (!regionDragging || !regionStart) return;
+    const p = pos(e);
+    const rect = { x: Math.min(regionStart.x, p.x), y: Math.min(regionStart.y, p.y),
+                   w: Math.abs(p.x - regionStart.x),  h: Math.abs(p.y - regionStart.y) };
+    drawRect(rect); regionRect = rect; updateCoords(rect);
+  });
+  document.addEventListener('mouseup', () => {
+    if (!regionDragging) return;
+    regionDragging = false;
+    if (regionRect && regionRect.w > 5 && regionRect.h > 5)
+      document.getElementById('region-apply-btn').disabled = false;
+  });
+})();
 
 // ── Submit ───────────────────────────────────────────────────────────────────
 async function submitJob() {
@@ -739,8 +1056,9 @@ function setProgress(pct, label) {
   if (label) document.getElementById('prog-label').textContent = label;
 }
 
-// ── Restore jobs on load (survives a page refresh within a server run) ─────────
+// ── Restore jobs + settings on load ──────────────────────────────────────────
 async function restore() {
+  await loadSavedSettings();
   try {
     const d = await (await fetch('/jobs')).json();
     (d.jobs || []).forEach(s => {
@@ -773,11 +1091,31 @@ def _free_port(preferred):
 
 
 if __name__ == "__main__":
+    import webview
+
     port = _free_port(DEFAULT_PORT)
     url = f"http://127.0.0.1:{port}"
-    print(f"\n{'─'*50}\n  VOD Editor UI\n  URL: {url}\n{'─'*50}\n")
-    threading.Thread(
-        target=lambda: (time.sleep(0.8), webbrowser.open(url)),
-        daemon=True,
-    ).start()
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+    print(f"\n{'-'*50}\n  VOD Editor UI\n  URL: {url}\n{'-'*50}\n")
+
+    # Flask must run in a background thread; pywebview owns the main thread.
+    flask_ready = threading.Event()
+
+    def run_flask():
+        import werkzeug.serving
+        _orig_make = werkzeug.serving.make_server
+
+        def _patched(*a, **kw):
+            srv = _orig_make(*a, **kw)
+            flask_ready.set()
+            return srv
+
+        werkzeug.serving.make_server = _patched
+        app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+
+    threading.Thread(target=run_flask, daemon=True).start()
+    flask_ready.wait(timeout=10)
+
+    webview.create_window("VOD Editor", url, width=1400, height=900,
+                          min_size=(900, 600))
+    webview.start()
+    os._exit(0)
