@@ -455,6 +455,7 @@ code { font-size:11px; background:var(--surf2); padding:1px 5px; border-radius:4
 
 .card  { background:var(--surf);  border:1px solid var(--border); border-radius:14px; }
 .card2 { background:var(--surf2); border:1px solid var(--border); border-radius:10px; }
+.drop-active { border-color:var(--purple) !important; box-shadow:0 0 0 2px rgba(26,105,176,.25); }
 
 .inp { width:100%; background:var(--surf2); border:1px solid var(--border); border-radius:8px;
        padding:7px 11px; font-size:13px; color:var(--text); outline:none; transition:border-color .15s; }
@@ -539,7 +540,7 @@ select.inp { cursor:pointer; }
     </div>
 
     <!-- Files -->
-    <div class="card" style="padding:16px;">
+    <div id="files-card" class="card" style="padding:16px;">
       <div style="display:flex;align-items:center;margin-bottom:14px;">
         <span class="section-label" style="flex:1;">Input Files</span>
         <button id="pick-btn" class="btn-ghost" onclick="pickFiles()">+ Add Files…</button>
@@ -548,7 +549,7 @@ select.inp { cursor:pointer; }
       <div id="empty-hint" style="text-align:center;padding:24px 0;color:var(--dim);font-size:13px;">
         <div style="font-size:26px;margin-bottom:7px;opacity:.5;">🎬</div>
         <div>No files selected</div>
-        <div style="font-size:11px;margin-top:3px;">Click "+ Add Files…" to open a file picker</div>
+        <div style="font-size:11px;margin-top:3px;">Drag video files here, or click "+ Add Files…"</div>
       </div>
       <div id="merge-note" style="display:none;font-size:11px;color:var(--purple2);margin-top:10px;">
         Merge mode: files are stitched into one continuous video in the order shown (no cutting).
@@ -768,17 +769,63 @@ function renderFiles() {
       <button onclick="removeFile(${i})" style="background:none;border:none;cursor:pointer;color:var(--dim);font-size:17px;line-height:1;padding:0 3px;">×</button>`;
     li.addEventListener('dragstart', () => { dragSrc = i; li.classList.add('dragging'); });
     li.addEventListener('dragend',   () => { li.classList.remove('dragging'); dragSrc = -1; });
-    li.addEventListener('dragover',  e => { e.preventDefault(); li.classList.add('drag-over'); });
+    // Only show drag-over highlight and consume the event for internal reorders.
+    // External OS file drops (dragSrc === -1) are allowed to bubble up to the card zone.
+    li.addEventListener('dragover',  e => { e.preventDefault(); if (dragSrc >= 0) li.classList.add('drag-over'); });
     li.addEventListener('dragleave', () => li.classList.remove('drag-over'));
     li.addEventListener('drop', e => {
       e.preventDefault(); li.classList.remove('drag-over');
-      if (dragSrc < 0 || dragSrc === i) return;
-      const m = files.splice(dragSrc, 1)[0]; files.splice(i, 0, m); renderFiles();
+      if (dragSrc >= 0 && dragSrc !== i) {
+        const m = files.splice(dragSrc, 1)[0]; files.splice(i, 0, m); renderFiles();
+        e.stopPropagation(); // internal reorder handled — don't let card zone re-process it
+      }
+      // External drop (dragSrc === -1): no stopPropagation, bubbles to card handler below
     });
     ul.appendChild(li);
   });
 }
 function removeFile(i) { files.splice(i, 1); renderFiles(); }
+
+// ── OS file drag-and-drop onto the files card ─────────────────────────────────
+// dragCounter handles the enter/leave flicker that occurs when the pointer moves
+// between child elements (each child fires its own enter/leave pair).
+const VIDEO_EXTS = new Set(['mkv','mp4','mov','avi','webm','m4v','ts','flv']);
+const filesCard = document.getElementById('files-card');
+let dragCounter = 0;
+
+filesCard.addEventListener('dragenter', e => {
+  if (dragSrc >= 0) return;                            // internal row reorder — ignore
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  if (++dragCounter === 1) filesCard.classList.add('drop-active');
+});
+filesCard.addEventListener('dragleave', e => {
+  if (dragSrc >= 0) return;
+  if (--dragCounter <= 0) { dragCounter = 0; filesCard.classList.remove('drop-active'); }
+});
+filesCard.addEventListener('dragover', e => {
+  if (dragSrc >= 0) return;
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+filesCard.addEventListener('drop', e => {
+  dragCounter = 0; filesCard.classList.remove('drop-active');
+  if (dragSrc >= 0) return;                            // internal reorder already handled
+  if (!e.dataTransfer.files.length) return;
+  e.preventDefault();
+  let added = false;
+  for (const file of e.dataTransfer.files) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    if (!VIDEO_EXTS.has(ext)) continue;
+    const path = file.path || '';    // WebView2 exposes full local path here
+    if (!path || files.find(f => f.path === path)) continue;
+    files.push({ name: file.name, path, size: file.size });
+    added = true;
+  }
+  if (added) renderFiles();
+});
+
 function fmtBytes(n) {
   if (!n) return '—';
   if (n < 1048576) return (n/1024).toFixed(1)+' KB';
