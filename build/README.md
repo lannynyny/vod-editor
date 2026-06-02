@@ -33,7 +33,18 @@ This downloads a static ffmpeg (gyan.dev *release-essentials*, GPL — includes 
 `loudnorm`, `freezedetect`, and `silencedetect` filters we use plus libx264) and copies
 `ffmpeg.exe`, `ffprobe.exe`, and its license into `build\ffmpeg\`.
 
-### 4. Build the app folder with PyInstaller
+### 4. Generate the app icon (once, or after editing the design)
+
+```powershell
+python build\make_icon.py
+```
+
+Writes `build\icon.ico` (a stylised MTG card back: the five WUBRG circles ringing a
+play button). The spec embeds it into the exe automatically if present, so the
+Start-menu and desktop shortcuts use it. The committed `icon.ico` is reused if you
+skip this step.
+
+### 5. Build the app folder with PyInstaller
 
 ```powershell
 pyinstaller build\vod_editor.spec
@@ -50,7 +61,7 @@ Smoke-test it before packaging:
 
 A browser tab should open to the app; pick a video and process it.
 
-### 5. Build the installer with Inno Setup
+### 6. Build the installer with Inno Setup
 
 ```powershell
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" build\installer.iss
@@ -65,7 +76,8 @@ Output: `build\Output\VODEditor-Setup.exe` — the shippable installer.
 - `ffmpeg_locate.py` — finds the bundled `ffmpeg.exe`/`ffprobe.exe` (via `sys._MEIPASS`
   when frozen) and picks the best H.264 encoder (NVENC → QuickSync → AMF → libx264).
 - `platform_win.py` — native file dialog, Explorer reveal, prevent-sleep, process-tree kill.
-- `build/vod_editor.spec` — PyInstaller config (onedir, windowed, bundles ffmpeg).
+- `build/vod_editor.spec` — PyInstaller config (onedir, windowed, bundles ffmpeg, embeds icon.ico).
+- `build/make_icon.py` — renders `build/icon.ico` (the app/shortcut icon).
 - `build/installer.iss` — Inno Setup config.
 
 ## Verifying on a clean machine

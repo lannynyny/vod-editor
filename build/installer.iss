@@ -13,6 +13,8 @@
 #define AppExeName "VOD Editor.exe"
 
 [Setup]
+; AppId is a stable GUID — never change it between versions. Inno Setup uses it to
+; locate and silently uninstall the previous installation before writing new files.
 AppId={{8E6F2C1A-2B3D-4E5F-9A7B-VODEDITOR0001}
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -27,6 +29,11 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; Automatically uninstall any previously-installed version (same AppId) before
+; installing, so users never end up with two copies or stale files.
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
 ; No admin rights needed if installed per-user; use lowest and let DefaultDirName decide.
 PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\dist\{#AppName}\_internal\ffmpeg\ffmpeg-LICENSE.txt
@@ -48,3 +55,50 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Silently uninstall any previous version before installing new files.
+  Inno Setup's built-in upgrade path handles same-dir overwrites fine, but running
+  the old uninstaller first removes files that no longer ship (e.g. renamed DLLs)
+  and ensures a clean slate on every update. }
+function GetUninstallString(): String;
+var
+  sUnInstPath: String;
+  sUnInstallString: String;
+begin
+  sUnInstPath := ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#emit SetupSetting("AppId")}_is1');
+  sUnInstallString := '';
+  if not RegQueryStringValue(HKLM, sUnInstPath, 'UninstallString', sUnInstallString) then
+    RegQueryStringValue(HKCU, sUnInstPath, 'UninstallString', sUnInstallString);
+  Result := sUnInstallString;
+end;
+
+function IsUpgrade(): Boolean;
+begin
+  Result := (GetUninstallString() <> '');
+end;
+
+function UnInstallOldVersion(): Integer;
+var
+  sUnInstallString: String;
+  iResultCode: Integer;
+begin
+  Result := 0;
+  sUnInstallString := GetUninstallString();
+  if sUnInstallString <> '' then begin
+    sUnInstallString := RemoveQuotes(sUnInstallString);
+    if Exec(sUnInstallString, '/SILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE,
+            ewWaitUntilTerminated, iResultCode) then
+      Result := iResultCode
+    else
+      Result := 1;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssInstall) then begin
+    if IsUpgrade() then
+      UnInstallOldVersion();
+  end;
+end;

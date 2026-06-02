@@ -53,7 +53,8 @@ def _exe_name(base: str) -> str:
 def _find(base: str) -> str:
     name = _exe_name(base)
     bundle = _bundle_dir()
-    for cand in (bundle / name, bundle / "ffmpeg" / name, bundle / "bin" / name):
+    for cand in (bundle / name, bundle / "ffmpeg" / name, bundle / "bin" / name,
+                 bundle / "build" / "ffmpeg" / name):   # dev: ffmpeg staged by fetch_ffmpeg.ps1
         if cand.is_file():
             return str(cand)
     on_path = shutil.which(base)

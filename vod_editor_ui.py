@@ -158,6 +158,19 @@ class JobQueue:
         if job:
             job.request_cancel()
 
+    def shutdown(self):
+        """Cancel every active job and kill its ffmpeg process tree.
+
+        Called on window close: on Windows a child ffmpeg.exe outlives its parent,
+        and because it runs from the install folder it would keep that folder locked
+        ("can't delete, still in use"). Killing the tree here releases the lock.
+        """
+        with self._lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            if job.status in ("running", "queued"):
+                job.request_cancel()
+
     def _run_loop(self):
         while True:
             job_id = self._q.get()
@@ -501,6 +514,7 @@ select.inp { cursor:pointer; }
 </style>
 </head>
 <body>
+<div id="tip-bubble"></div>
 
 <header style="border-bottom:1px solid var(--border);background:#080500;padding:13px 22px;">
   <div style="max-width:1180px;margin:auto;display:flex;align-items:center;gap:12px;">
@@ -549,7 +563,17 @@ select.inp { cursor:pointer; }
       </button>
       <div id="settings-panel" style="display:none;padding:0 16px 16px;border-top:1px solid var(--border);">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px;">
-          <div><label class="lbl">FPS</label><input id="s-fps" class="inp" type="number" value="30" min="24" max="120"></div>
+          <div><label class="lbl">Frame Rate</label>
+            <select id="s-fps" class="inp">
+              <option value="24000/1001">23.976</option>
+              <option value="24">24</option>
+              <option value="25">25</option>
+              <option value="30000/1001" selected>29.97</option>
+              <option value="30">30</option>
+              <option value="50">50</option>
+              <option value="60000/1001">59.94</option>
+              <option value="60">60</option>
+            </select></div>
           <div><label class="lbl">Audio Mode</label>
             <select id="s-audio-mode" class="inp">
               <option value="stereo">Stereo</option>
@@ -558,11 +582,6 @@ select.inp { cursor:pointer; }
               <option value="mono_mix">Mono – Mix L+R</option>
             </select></div>
           <div><label class="lbl">Audio Bitrate</label><input id="s-abitrate" class="inp" type="text" value="256k"></div>
-          <div><label class="lbl">Final Video</label>
-            <select id="s-final-mode" class="inp">
-              <option value="copy">Copy (fast)</option>
-              <option value="reencode">Re-encode (slow)</option>
-            </select></div>
         </div>
         <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
           <div style="font-size:10px;color:var(--purple2);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;">Static + Silence Detection</div>
@@ -580,12 +599,6 @@ select.inp { cursor:pointer; }
               <input id="s-sil-duration" class="inp" type="text" value="1.0">
             </div>
             <div>
-              <label class="lbl">Freeze Sensitivity
-                <span class="info-tip" data-tip="How much the image must change frame-to-frame to be considered moving. Lower = stricter. 0.01 catches near-still frames like loading screens. Raise if slow camera movement is being incorrectly cut.">i</span>
-              </label>
-              <input id="s-freeze-noise" class="inp" type="text" value="0.01">
-            </div>
-            <div>
               <label class="lbl">Freeze Min Duration (s)
                 <span class="info-tip" data-tip="Frozen or static video must persist for at least this many seconds before it is removed.">i</span>
               </label>
@@ -595,7 +608,7 @@ select.inp { cursor:pointer; }
               <label class="lbl">Buffer / Padding (s)
                 <span class="info-tip" data-tip="Extra seconds kept on each side of every cut point. Prevents hard edits mid-word or mid-action. Increase if cuts feel too abrupt.">i</span>
               </label>
-              <input id="s-buffer" class="inp" type="text" value="1.0">
+              <input id="s-buffer" class="inp" type="text" value="0.5">
             </div>
             <div>
               <label class="lbl">Ignore Region (X:Y:W:H)
@@ -615,6 +628,29 @@ select.inp { cursor:pointer; }
           <div style="display:flex;gap:6px;">
             <input id="s-work-dir" class="inp" type="text" placeholder="blank = same folder as output" style="flex:1;">
             <button class="btn-ghost" onclick="pickFolder()" style="padding:5px 12px;flex-shrink:0;">Browse…</button>
+          </div>
+        </div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+          <button onclick="toggleAdvanced()" style="width:100%;padding:0;background:none;border:none;cursor:pointer;display:flex;align-items:center;gap:8px;color:var(--purple2);">
+            <span style="font-size:10px;text-transform:uppercase;letter-spacing:.06em;">Advanced</span>
+            <svg id="advanced-arrow" width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="margin-left:auto;transition:transform .2s;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
+          </button>
+          <div id="advanced-panel" style="display:none;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px;">
+            <div><label class="lbl">Final Video
+                <span class="info-tip" data-tip="Re-encode produces a YouTube-ready file capped at the bitrate below (default 10 Mbps). Copy passes the high-bitrate intermediate straight through — much larger files, only useful if you'll re-encode elsewhere.">i</span>
+              </label>
+              <select id="s-final-mode" class="inp">
+                <option value="reencode">Re-encode (YouTube-ready)</option>
+                <option value="copy">Copy intermediate (large)</option>
+              </select></div>
+            <div><label class="lbl">Output Bitrate
+                <span class="info-tip" data-tip="Maximum bitrate of the final output. 10 Mbps is plenty for 1080p on YouTube. Only applies when Final Video is set to Re-encode.">i</span>
+              </label>
+              <input id="s-final-bitrate" class="inp" type="text" value="10M"></div>
+            <div><label class="lbl">Freeze Sensitivity
+                <span class="info-tip" data-tip="How much the image must change frame-to-frame to be considered moving. Lower = stricter. 0.005 catches near-still frames like loading screens. Raise if slow camera movement is being incorrectly cut.">i</span>
+              </label>
+              <input id="s-freeze-noise" class="inp" type="text" value="0.005"></div>
           </div>
         </div>
         <div id="merge-loud-wrap" style="margin-top:12px;display:none;">
@@ -662,13 +698,13 @@ select.inp { cursor:pointer; }
 .lbl{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--dim);margin-bottom:4px;}
 .info-tip{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;
   border-radius:50%;background:var(--border);color:var(--muted);font-size:8px;font-weight:700;
-  cursor:default;position:relative;flex-shrink:0;user-select:none;}
-.info-tip::after{content:attr(data-tip);position:absolute;bottom:calc(100% + 7px);left:50%;
-  transform:translateX(-50%);background:var(--surf);border:1px solid var(--border);
-  color:var(--text);font-size:11px;line-height:1.55;padding:8px 11px;border-radius:8px;
-  width:250px;text-align:left;white-space:normal;opacity:0;pointer-events:none;
-  transition:opacity .15s;z-index:300;font-weight:400;text-transform:none;letter-spacing:normal;}
-.info-tip:hover::after{opacity:1;}
+  cursor:default;flex-shrink:0;user-select:none;}
+/* Tooltip is a single shared bubble positioned via JS so it clamps to the viewport
+   instead of clipping off the left/top edge near the panel boundary. */
+#tip-bubble{position:fixed;top:0;left:0;max-width:250px;background:var(--surf);
+  border:1px solid var(--border);color:var(--text);font-size:11px;line-height:1.55;
+  padding:8px 11px;border-radius:8px;text-align:left;white-space:normal;opacity:0;
+  pointer-events:none;transition:opacity .12s;z-index:1100;font-weight:400;}
 </style>
 
 <!-- Region picker modal -->
@@ -760,6 +796,35 @@ function setMode(m) {
   document.getElementById('run-btn').textContent = m === 'merge' ? '▶ Merge Clips' : '▶ Process Video';
 }
 
+// ── Tooltips (shared bubble, viewport-clamped) ────────────────────────────────
+const tipBubble = document.getElementById('tip-bubble');
+function showTip(el) {
+  const text = el.getAttribute('data-tip');
+  if (!text) return;
+  tipBubble.textContent = text;
+  tipBubble.style.opacity = '0';           // reset so measurement is clean
+  tipBubble.style.left = '0px';
+  tipBubble.style.top = '0px';
+  const r = el.getBoundingClientRect();
+  const m = 8;                             // keep this far from any viewport edge
+  const bw = tipBubble.offsetWidth, bh = tipBubble.offsetHeight;
+  let left = r.left + r.width / 2 - bw / 2;
+  left = Math.max(m, Math.min(left, window.innerWidth - bw - m));
+  let top = r.top - bh - 7;                // prefer above the icon
+  if (top < m) top = r.bottom + 7;         // flip below when there's no room above
+  tipBubble.style.left = left + 'px';
+  tipBubble.style.top = top + 'px';
+  tipBubble.style.opacity = '1';
+}
+function hideTip() { tipBubble.style.opacity = '0'; }
+document.addEventListener('mouseover', e => {
+  const t = e.target.closest('.info-tip');
+  if (t) showTip(t);
+});
+document.addEventListener('mouseout', e => {
+  if (e.target.closest('.info-tip')) hideTip();
+});
+
 // ── Settings ─────────────────────────────────────────────────────────────────
 function toggleSettings() {
   const p = document.getElementById('settings-panel'), a = document.getElementById('settings-arrow');
@@ -767,11 +832,17 @@ function toggleSettings() {
   p.style.display = open ? '' : 'none';
   a.style.transform = open ? 'rotate(180deg)' : '';
 }
+function toggleAdvanced() {
+  const p = document.getElementById('advanced-panel'), a = document.getElementById('advanced-arrow');
+  const open = p.style.display === 'none';
+  p.style.display = open ? 'grid' : 'none';
+  a.style.transform = open ? 'rotate(180deg)' : '';
+}
 function getSettings() {
   return {
     FPS: val('s-fps'),
     AUDIO_MODE: val('s-audio-mode'), AUDIO_BITRATE: val('s-abitrate'),
-    FINAL_VIDEO_MODE: val('s-final-mode'),
+    FINAL_VIDEO_MODE: val('s-final-mode'), FINAL_VIDEO_BITRATE: val('s-final-bitrate'),
     SILENCE_THRESHOLD: val('s-sil-threshold'), SILENCE_DURATION: val('s-sil-duration'),
     FREEZE_NOISE: val('s-freeze-noise'), FREEZE_DURATION: val('s-freeze-duration'),
     BUFFER_SECONDS: val('s-buffer'), IGNORE_REGION: val('s-ignore-region'),
@@ -783,7 +854,8 @@ const val = id => document.getElementById(id).value;
 // ── Settings persistence ──────────────────────────────────────────────────────
 const SETTINGS_FIELDS = {
   FPS: 's-fps', AUDIO_MODE: 's-audio-mode', AUDIO_BITRATE: 's-abitrate',
-  FINAL_VIDEO_MODE: 's-final-mode', SILENCE_THRESHOLD: 's-sil-threshold',
+  FINAL_VIDEO_MODE: 's-final-mode', FINAL_VIDEO_BITRATE: 's-final-bitrate',
+  SILENCE_THRESHOLD: 's-sil-threshold',
   SILENCE_DURATION: 's-sil-duration', FREEZE_NOISE: 's-freeze-noise',
   FREEZE_DURATION: 's-freeze-duration', BUFFER_SECONDS: 's-buffer',
   IGNORE_REGION: 's-ignore-region', WORK_PARENT_DIR: 's-work-dir',
@@ -1115,7 +1187,19 @@ if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
     flask_ready.wait(timeout=10)
 
-    webview.create_window("VOD Editor", url, width=1400, height=900,
-                          min_size=(900, 600))
+    window = webview.create_window("VOD Editor", url, width=1400, height=900,
+                                   min_size=(900, 600))
+
+    def _on_closing(*_):
+        # Start tearing down in-flight encodes the moment the window begins to
+        # close, so no ffmpeg child is left holding a lock on the install folder.
+        JOBS.shutdown()
+
+    try:
+        window.events.closing += _on_closing
+    except Exception:
+        pass
+
     webview.start()
+    JOBS.shutdown()        # belt-and-suspenders: ensure no ffmpeg survives us
     os._exit(0)

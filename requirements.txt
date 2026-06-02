@@ -1,3 +1,4 @@
 # Runtime dependency. Everything else the pipeline needs is the Python standard
 # library plus the bundled ffmpeg/ffprobe binaries (no auto-editor, no bash).
 Flask>=3.0,<4
+pywebview>=5.0

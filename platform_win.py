@@ -43,6 +43,28 @@ _OSA_DIALOG = [
 ]
 
 
+_PS_FOLDER_DIALOG = (
+    "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
+    "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+    "$d.Description = 'Select scratch / temp directory';"
+    "$d.ShowNewFolderButton = $true;"
+    "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+    "{ Write-Output $d.SelectedPath }"
+)
+
+
+def pick_folder() -> dict:
+    """Show a native folder picker. Returns {"path": str} or {"cancelled": True}."""
+    if _IS_WIN:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", _PS_FOLDER_DIALOG],
+            capture_output=True, text=True, timeout=300, creationflags=_NO_WINDOW,
+        )
+        path = proc.stdout.strip()
+        return {"path": path} if path else {"cancelled": True}
+    return {"error": "Folder dialog only available on Windows."}
+
+
 def pick_files() -> dict:
     """
     Show a native multi-select file dialog. Returns

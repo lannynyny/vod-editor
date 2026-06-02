@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 *.egg-info/
 .DS_Store
+._*
+*.app/
 output-*.mkv
 *_Edit.mp4
 *_Merged.mp4
@@ -17,3 +19,6 @@ build/build/
 build/Output/
 build/ffmpeg/
 build/*.ico
+build/work/
+build/vod_editor/
+.claude/

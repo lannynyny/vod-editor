@@ -37,7 +37,8 @@ a = Analysis(
     pathex=[root],
     binaries=[],
     datas=_datas,
-    hiddenimports=[],
+    hiddenimports=["webview", "webview.platforms.winforms", "webview.platforms.mshtml",
+                   "clr", "pythonnet"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["tkinter", "test", "unittest"],  # not used at runtime; trims the bundle

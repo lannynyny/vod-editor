@@ -48,20 +48,22 @@ class CancelledError(Exception):
 # ────────────────────────────────────────────────────────────────────────────
 @dataclass
 class Settings:
-    fps: int = 30
-    intermediate_bitrate: str = "18M"
+    fps: str = "30000/1001"                     # output frame rate (rational; 29.97 default)
+    intermediate_bitrate: str = "100M"          # VBV ceiling for the all-intra mezzanine
+    intermediate_crf: int = 16                  # quality target for the mezzanine (capped by ceiling)
     intermediate_vcodec: str = ""               # "" = autodetect best H.264 encoder
     audio_mode: str = "stereo"                  # stereo|mono_left|mono_right|mono_mix
     audio_bitrate: str = "256k"
     audio_sample_rate: int = 48000
-    final_video_mode: str = "copy"              # copy|reencode
+    final_video_mode: str = "reencode"          # copy|reencode (reencode -> YouTube-ready 10M)
+    final_bitrate: str = "10M"                  # VBV ceiling for the final output
     final_crf: int = 18
     final_preset: str = "medium"
     # static + silence detection
     silence_threshold: float = -45.0
-    silence_duration: float = 1.5
-    freeze_noise: float = 0.1
-    freeze_duration: float = 1.5
+    silence_duration: float = 1.0
+    freeze_noise: float = 0.005
+    freeze_duration: float = 1.0
     buffer_seconds: float = 0.5
     ignore_region: str = "1780:950:300:300"     # X:Y:W:H of webcam/overlay; "" disables
     work_parent_dir: str = ""                   # scratch root; "" = beside output
@@ -87,13 +89,15 @@ class Settings:
             if v:
                 setattr(s, attr, v)
 
-        num("FPS", "fps", int)
+        txt("FPS", "fps")
         txt("INTERMEDIATE_VIDEO_BITRATE", "intermediate_bitrate")
+        num("INTERMEDIATE_CRF", "intermediate_crf", int)
         txt("INTERMEDIATE_VCODEC", "intermediate_vcodec")
         txt("AUDIO_MODE", "audio_mode")
         txt("AUDIO_BITRATE", "audio_bitrate")
         num("AUDIO_SAMPLE_RATE", "audio_sample_rate", int)
         txt("FINAL_VIDEO_MODE", "final_video_mode")
+        txt("FINAL_VIDEO_BITRATE", "final_bitrate")
         num("FINAL_CRF", "final_crf", int)
         txt("FINAL_PRESET", "final_preset")
         num("SILENCE_THRESHOLD", "silence_threshold", float)
@@ -328,19 +332,25 @@ class Pipeline:
         fd, intermediate = tempfile.mkstemp(prefix="vod_intra_", suffix=".mkv", dir=scratch)
         os.close(fd)
         vf = self._norm_vfilter(target_w, target_h)
+        ceiling = self.s.intermediate_bitrate
         cmd = [
             self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
             "-i", in_file,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", vf,
-            "-c:v", self.encoder, "-b:v", self.s.intermediate_bitrate,
-            "-g", "1",                                  # all-intra
+            # All-intra (every frame a keyframe) keeps copy-cuts frame-accurate. A
+            # capped-CRF encode holds visual quality while a VBV ceiling stops the
+            # mezzanine from ballooning — it only needs to feed the final encode.
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", str(self.s.intermediate_crf),
+            "-maxrate", ceiling, "-bufsize", _double_rate(ceiling),
+            "-g", "1",
             "-c:a", "flac", "-ar", str(self.s.audio_sample_rate), "-ac", "2",
             "-y", intermediate,
         ]
         self.log(f"[i] Normalizing + all-intra transcode "
-                 f"({self.encoder} @ {self.s.intermediate_bitrate}, "
-                 f"{target_w}x{target_h}@{self.s.fps}) …")
+                 f"(libx264 crf={self.s.intermediate_crf}, ≤{ceiling} "
+                 f"@ {target_w}x{target_h}@{self.s.fps}) …")
         self._run(cmd, step="Transcoding", total_secs=dur, band=band)
         return intermediate
 
@@ -524,7 +534,9 @@ class Pipeline:
         return vals
 
     # ---- Step 4: final output ----
-    def final_mux(self, src: str, out_file: str, loud: Optional[dict], band=(90, 100)):
+    def final_mux(self, src: str, out_file: str, loud: Optional[dict], band=(90, 100),
+                  video_mode: Optional[str] = None):
+        mode = video_mode or self.s.final_video_mode
         pre = self._pre_audio_filter()
         if loud:
             core = ("loudnorm=I=-16:TP=-1.5:LRA=11:"
@@ -538,9 +550,13 @@ class Pipeline:
 
         cmd = [self.ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "info", "-stats",
                "-i", src, "-map", "0:v:0", "-map", "0:a:0?"]
-        if self.s.final_video_mode == "reencode":
+        if mode == "reencode":
+            # Capped CRF: quality-driven, but a VBV ceiling keeps the YouTube-ready
+            # output at/under the target bitrate (default ~10 Mbps).
             cmd += ["-fps_mode", "cfr", "-r", str(self.s.fps),
                     "-c:v", "libx264", "-crf", str(self.s.final_crf),
+                    "-maxrate", self.s.final_bitrate,
+                    "-bufsize", _double_rate(self.s.final_bitrate),
                     "-preset", self.s.final_preset, "-profile:v", "high",
                     "-pix_fmt", "yuv420p"]
         else:
@@ -550,7 +566,8 @@ class Pipeline:
         if self.s.audio_mode != "stereo":
             cmd += ["-ac", "1"]
         cmd += [out_file]
-        self.log(f"[i] Final output (video {self.s.final_video_mode}, AAC + loudnorm) …")
+        vdesc = f"reencode ≤{self.s.final_bitrate}" if mode == "reencode" else "copy"
+        self.log(f"[i] Final output (video {vdesc}, AAC + loudnorm) …")
         self._run(cmd, step="Final output", total_secs=dur, band=band)
 
     # ---- orchestration ----
@@ -630,7 +647,9 @@ class Pipeline:
                     _silent_remove(np_)
             if normalize_loudness:
                 loud = self.measure_loudness(target, band=(90, 95))
-                self.final_mux(target, out_file, loud, band=(95, 100))
+                # Merge stitches already-finished clips: re-normalize audio but keep
+                # the video as-is rather than re-compressing it to the final ceiling.
+                self.final_mux(target, out_file, loud, band=(95, 100), video_mode="copy")
                 _silent_remove(target)
             self.io.progress(100, "Complete")
             self.log(f"Processing complete. Final file saved as: {out_file}")
@@ -648,6 +667,17 @@ class Pipeline:
 # ────────────────────────────────────────────────────────────────────────────
 # small fs helpers
 # ────────────────────────────────────────────────────────────────────────────
+def _double_rate(rate: str) -> str:
+    """'18M' -> '36M', '800k' -> '1600k'. Used for the VBV bufsize (2x the ceiling)."""
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)\s*$", rate or "")
+    if not m:
+        return rate
+    val = float(m.group(1)) * 2
+    if val.is_integer():
+        val = int(val)
+    return f"{val}{m.group(2)}"
+
+
 def _silent_remove(path):
     try:
         os.remove(path)
@@ -685,8 +715,9 @@ def _build_argparser():
     ap.add_argument("--freeze-duration", type=float)
     ap.add_argument("--buffer", type=float, dest="buffer_seconds")
     ap.add_argument("--ignore-region")
-    ap.add_argument("--fps", type=int)
+    ap.add_argument("--fps", help="output frame rate, e.g. 30 or 30000/1001")
     ap.add_argument("--vbitrate", dest="intermediate_bitrate")
+    ap.add_argument("--final-bitrate", dest="final_bitrate")
     ap.add_argument("--vcodec", dest="intermediate_vcodec")
     ap.add_argument("--audio-mode")
     ap.add_argument("--work-dir", dest="work_parent_dir")
@@ -698,8 +729,8 @@ def main(argv=None):
     s = Settings()
     for attr in ("silence_threshold", "silence_duration", "freeze_noise",
                  "freeze_duration", "buffer_seconds", "ignore_region", "fps",
-                 "intermediate_bitrate", "intermediate_vcodec", "audio_mode",
-                 "work_parent_dir"):
+                 "intermediate_bitrate", "final_bitrate", "intermediate_vcodec",
+                 "audio_mode", "work_parent_dir"):
         v = getattr(args, attr, None)
         if v is not None:
             setattr(s, attr, v)

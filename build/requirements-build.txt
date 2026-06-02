@@ -1,3 +1,4 @@
 # Build-time only (for producing the Windows installer). Install into the build venv
 # in addition to the runtime requirements.txt.
 PyInstaller>=6.6
+Pillow>=10            # build/make_icon.py renders the app/shortcut icon
