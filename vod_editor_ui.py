@@ -812,19 +812,19 @@ filesCard.addEventListener('dragover', e => {
 filesCard.addEventListener('drop', e => {
   dragCounter = 0; filesCard.classList.remove('drop-active');
   if (dragSrc >= 0) return;                            // internal reorder already handled
-  if (!e.dataTransfer.files.length) return;
   e.preventDefault();
+  // File paths come from the Python-side pywebview drop handler via addDroppedFiles().
+  // WebView2 does not expose file.path on File objects; pywebview resolves paths
+  // through CoreWebView2File.Path and calls back here once they are known.
+});
+
+function addDroppedFiles(newFiles) {
   let added = false;
-  for (const file of e.dataTransfer.files) {
-    const ext = file.name.split('.').pop().toLowerCase();
-    if (!VIDEO_EXTS.has(ext)) continue;
-    const path = file.path || '';    // WebView2 exposes full local path here
-    if (!path || files.find(f => f.path === path)) continue;
-    files.push({ name: file.name, path, size: file.size });
-    added = true;
+  for (const f of newFiles) {
+    if (!files.find(x => x.path === f.path)) { files.push(f); added = true; }
   }
   if (added) renderFiles();
-});
+}
 
 function fmtBytes(n) {
   if (!n) return '—';
@@ -1236,6 +1236,44 @@ if __name__ == "__main__":
 
     window = webview.create_window("VOD Editor", url, width=1400, height=900,
                                    min_size=(900, 600))
+
+    _VIDEO_EXTS = {'mkv', 'mp4', 'mov', 'avi', 'webm', 'm4v', 'ts', 'flv'}
+
+    def _on_loaded():
+        # Register a pywebview DOM drop handler so WebView2 can provide the
+        # actual local file paths (via CoreWebView2File.Path / pywebviewFullPath).
+        def _handle_drop(e):
+            dropped = (e.get('dataTransfer') or {}).get('files') or []
+            new_files = []
+            for f in dropped:
+                path = f.get('pywebviewFullPath', '')
+                if not path:
+                    continue
+                ext = path.rsplit('.', 1)[-1].lower()
+                if ext not in _VIDEO_EXTS:
+                    continue
+                size = os.path.getsize(path) if os.path.isfile(path) else 0
+                new_files.append({
+                    'name': os.path.basename(path),
+                    'path': path,
+                    'size': size,
+                })
+            if new_files:
+                window.evaluate_js(f'addDroppedFiles({json.dumps(new_files)})')
+
+        try:
+            card = window.dom.get_element('#files-card')
+            if card is not None:
+                card.on('drop', _handle_drop)
+            else:
+                print("drag-and-drop: #files-card not found in DOM")
+        except Exception as exc:
+            print(f"drag-and-drop: failed to register drop handler: {exc!r}")
+
+    try:
+        window.events.loaded += _on_loaded
+    except Exception:
+        pass
 
     def _on_closing(*_):
         # Start tearing down in-flight encodes the moment the window begins to
