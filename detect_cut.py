@@ -20,9 +20,11 @@ Options:
 """
 
 import argparse
+import math
 import re
 import subprocess
 import sys
+from fractions import Fraction
 
 
 def parse_args():
@@ -37,6 +39,10 @@ def parse_args():
     p.add_argument("--ignore-region",     default="",  metavar="X:Y:W:H")
     p.add_argument("--ffmpeg",            default="ffmpeg")
     p.add_argument("--ffprobe",           default="ffprobe")
+    # Audio is normalized to this sample rate in the intermediate so the frame/sample
+    # cut grid stays small and exact regardless of the source rate (e.g. 44.1 kHz at
+    # an NTSC frame rate would otherwise need a multi-second grid). 48 kHz is standard.
+    p.add_argument("--audio-sample-rate", type=int, default=48000, metavar="HZ")
     # All-intra intermediate: re-encode the input once to an all-keyframe
     # mezzanine so that copy-cuts are frame-accurate and never stutter.
     p.add_argument("--intermediate-codec",   default="h264_videotoolbox",
@@ -62,6 +68,69 @@ def get_duration(ffprobe, path):
         capture_output=True, text=True, check=True,
     )
     return float(r.stdout.strip() or "0")
+
+
+def get_fps(ffprobe, path):
+    r = subprocess.run(
+        [ffprobe, "-v", "error",
+         "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate",
+         "-of", "default=nw=1:nk=1", path],
+        capture_output=True, text=True, check=True,
+    )
+    return r.stdout.strip() or "30/1"
+
+
+def get_audio_sample_rate(ffprobe, path):
+    r = subprocess.run(
+        [ffprobe, "-v", "error",
+         "-select_streams", "a:0",
+         "-show_entries", "stream=sample_rate",
+         "-of", "default=nw=1:nk=1", path],
+        capture_output=True, text=True, check=True,
+    )
+    return int(r.stdout.strip() or "48000")
+
+
+def _fps_rational(value):
+    """Parse an fps spec into an exact (numerator, denominator).
+
+    Accepts a rational ("30000/1001"), an integer ("60"), or a decimal. Decimal
+    NTSC/film rates (29.97, 59.94, 23.976, …) map to their exact k*1000/1001 form
+    instead of being rounded to an integer, so the frame/sample grid stays both small
+    AND correct; other decimals fall back to an exact reduced fraction. ffprobe normally
+    reports a rational, but this keeps the math correct for any form."""
+    s = str(value).strip()
+    if "/" in s:
+        n, d = s.split("/", 1)
+        n, d = int(n), int(d)
+        return (n, d) if (n > 0 and d > 0) else (30, 1)
+    f = float(s)
+    if abs(f - round(f)) < 1e-6:                     # exact integer fps
+        return int(round(f)), 1
+    k = round(f * 1001 / 1000)                        # NTSC/film family k*1000/1001
+    if k > 0 and abs(f - k * 1000 / 1001) < 1e-3:
+        return k * 1000, 1001
+    fr = Fraction(s).limit_denominator(1_000_000)     # exact decimal fallback
+    return fr.numerator, fr.denominator
+
+
+def _grid_frames(fps_str, sample_rate):
+    """Smallest run of whole video frames that is ALSO a whole number of audio
+    samples. At 30000/1001 fps + 48 kHz this is 5 frames (= 8008 samples): one
+    frame is SR*den/num = 1601.6 samples, so only multiples of 5 frames land on an
+    exact sample boundary. Cutting on this grid makes every segment span an integer
+    number of BOTH frames and samples — the only way to drive per-segment A/V residue
+    (and thus accumulated drift) to exactly zero. An exact-integer fps collapses to 1."""
+    num, den = _fps_rational(fps_str)
+    return num // math.gcd(num, int(sample_rate) * den)
+
+
+def _snap_to_grid(t, fps_str, sample_rate):
+    """Round t to the nearest frame/sample common boundary (see _grid_frames)."""
+    num, den = _fps_rational(fps_str)
+    period = _grid_frames(fps_str, sample_rate) * den / num
+    return round(t / period) * period
 
 
 def transcode_to_intermediate(args):
@@ -92,7 +161,10 @@ def transcode_to_intermediate(args):
         "-b:v", args.intermediate_bitrate,
         "-g", "1",                 # all-intra: every frame is a keyframe
         "-pix_fmt", "yuv420p",
-        "-c:a", "copy",            # audio is untouched until the loudnorm step
+        # Normalize audio to a fixed rate (one clean resample of the whole track) so the
+        # per-segment cut grid stays small and exact; the cut then re-encodes at the same
+        # rate with no further resampling.
+        "-c:a", "flac", "-ar", str(args.audio_sample_rate), "-ac", "2",
         "-y", intermediate,
     ]
     print(f"[detect_cut] Transcoding to all-intra intermediate "
@@ -255,22 +327,51 @@ def cut_video(args, keep_ivs):
     segment_files = []
     concat_list_path = os.path.join(tmpdir, "concat.txt")
 
+    # Probe fps and audio sample rate once from the source (intermediate or raw input).
+    fps_str     = get_fps(args.ffprobe, args.input)
+    sample_rate = get_audio_sample_rate(args.ffprobe, args.input)
+    grid        = _grid_frames(fps_str, sample_rate)
+    print(f"[detect_cut] Cutting on a {grid}-frame grid "
+          f"(fps={fps_str}, {sample_rate} Hz) for exact A/V sync", flush=True)
+
     # Extract each segment to a separate file
-    for i, (start, end) in enumerate(keep_ivs):
+    for i, (raw_start, raw_end) in enumerate(keep_ivs):
+        # Snap BOTH endpoints to the frame/sample common grid so each segment spans an
+        # integer number of video frames AND audio samples (see _grid_frames). The keep
+        # boundaries already sit ~buffer seconds inside silent+static dead air, so
+        # snapping by up to half a grid step never clips real content.
+        start = _snap_to_grid(raw_start, fps_str, sample_rate)
+        end   = _snap_to_grid(raw_end,   fps_str, sample_rate)
+        if end <= start:
+            continue
         segment_path = os.path.join(tmpdir, f"seg_{i:04d}.mkv")
         duration = end - start
+        num, den = _fps_rational(fps_str)
+        nframes = round(duration * num / den)     # exact frame count (a grid multiple)
 
-        # -ss BEFORE -i = fast (keyframe) seek. On an all-intra source every
-        # frame is a keyframe, so this is BOTH fast and frame-accurate — the
-        # decode-then-seek penalty that made long inputs O(position) is gone.
-        # -avoid_negative_ts make_zero resets each segment to start at t=0 so
-        # the copy-concat that follows produces clean, monotonic timestamps.
+        # Fast container pre-roll (input -ss) then an accurate seek (output -ss =
+        # remainder) so the segment starts at exactly `start`.
+        input_seek = max(0.0, start - 2.0)
+        remainder  = start - input_seek
+        # Re-encode each segment to CFR — NOT a stream copy. A copy cut cannot guarantee
+        # an exact frame count at an arbitrary boundary, and a CFR encode bounded only by
+        # -t will occasionally emit one extra frame when the cut duration lands exactly on
+        # a frame boundary (float rounding). Either knocks the segment off the grid and
+        # reintroduces fractional-sample A/V drift that accumulates over many cuts. So we
+        # pin the video to EXACTLY `nframes` with -frames:v (a grid multiple) while -t
+        # lets the FLAC audio run the matching duration -> integer sample count, so the
+        # per-segment A/V residue is literally 0. libx264 gives deterministic frame timing
+        # (the all-intra intermediate is decoded and re-encoded once here; the join below
+        # is a plain stream copy).
         cmd = [
             args.ffmpeg, "-hide_banner",
-            "-ss", f"{start:.6f}",
-            "-t", f"{duration:.6f}",   # duration from seek point; unambiguous with input -ss
-            "-i", args.input,
-            "-c", "copy",  # lossless: the all-intra intermediate is the master
+            "-ss", f"{input_seek:.6f}", "-i", args.input,
+            "-ss", f"{remainder:.6f}", "-t", f"{duration:.6f}",
+            "-frames:v", str(nframes),
+            "-fps_mode", "cfr", "-r", f"{num}/{den}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+            "-g", "1", "-pix_fmt", "yuv420p",
+            "-c:a", "flac", "-ar", str(sample_rate), "-ac", "2",
             "-avoid_negative_ts", "make_zero",
             "-y", segment_path,
         ]

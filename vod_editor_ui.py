@@ -583,6 +583,17 @@ select.inp { cursor:pointer; }
               <option value="mono_mix">Mono – Mix L+R</option>
             </select></div>
           <div><label class="lbl">Audio Bitrate</label><input id="s-abitrate" class="inp" type="text" value="256k"></div>
+          <div><label class="lbl">Audio Tracks
+              <span class="info-tip" data-tip="Mixdown outputs one normalized track taken from your Mix Track below — best for upload. Mix + stems also keeps every other OBS track (mic, desktop, game…) as raw, sample-aligned stems so you can re-mix in Premiere/Resolve.">i</span>
+            </label>
+            <select id="s-audio-tracks" class="inp">
+              <option value="mixdown">Mixdown – single track</option>
+              <option value="stems">Mix + stems (keep all)</option>
+            </select></div>
+          <div><label class="lbl">Mix Track #
+              <span class="info-tip" data-tip="Which OBS audio track is your full mix. It drives silence detection, gets loudness-normalized, and is the default track players use. OBS Track 1 is normally the master mix that already contains every source. 1-based.">i</span>
+            </label>
+            <input id="s-mix-track" class="inp" type="number" min="1" step="1" value="1"></div>
         </div>
         <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
           <div style="font-size:10px;color:var(--purple2);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;">Static + Silence Detection</div>
@@ -637,15 +648,8 @@ select.inp { cursor:pointer; }
             <svg id="advanced-arrow" width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24" style="margin-left:auto;transition:transform .2s;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
           </button>
           <div id="advanced-panel" style="display:none;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px;">
-            <div><label class="lbl">Final Video
-                <span class="info-tip" data-tip="Re-encode produces a YouTube-ready file capped at the bitrate below (default 10 Mbps). Copy passes the high-bitrate intermediate straight through — much larger files, only useful if you'll re-encode elsewhere.">i</span>
-              </label>
-              <select id="s-final-mode" class="inp">
-                <option value="reencode">Re-encode (YouTube-ready)</option>
-                <option value="copy">Copy intermediate (large)</option>
-              </select></div>
             <div><label class="lbl">Output Bitrate
-                <span class="info-tip" data-tip="Maximum bitrate of the final output. 10 Mbps is plenty for 1080p on YouTube. Only applies when Final Video is set to Re-encode.">i</span>
+                <span class="info-tip" data-tip="Maximum bitrate of the final YouTube-ready MP4. 10 Mbps is plenty for 1080p. The output is always a clean, NLE-safe H.264 file (BT.709, faststart, regular keyframes).">i</span>
               </label>
               <input id="s-final-bitrate" class="inp" type="text" value="10M"></div>
             <div><label class="lbl">Freeze Sensitivity
@@ -889,7 +893,8 @@ function getSettings() {
   return {
     FPS: val('s-fps'),
     AUDIO_MODE: val('s-audio-mode'), AUDIO_BITRATE: val('s-abitrate'),
-    FINAL_VIDEO_MODE: val('s-final-mode'), FINAL_VIDEO_BITRATE: val('s-final-bitrate'),
+    AUDIO_TRACKS_MODE: val('s-audio-tracks'), MIX_TRACK: val('s-mix-track'),
+    FINAL_VIDEO_BITRATE: val('s-final-bitrate'),
     SILENCE_THRESHOLD: val('s-sil-threshold'), SILENCE_DURATION: val('s-sil-duration'),
     FREEZE_NOISE: val('s-freeze-noise'), FREEZE_DURATION: val('s-freeze-duration'),
     BUFFER_SECONDS: val('s-buffer'), IGNORE_REGION: val('s-ignore-region'),
@@ -901,7 +906,8 @@ const val = id => document.getElementById(id).value;
 // ── Settings persistence ──────────────────────────────────────────────────────
 const SETTINGS_FIELDS = {
   FPS: 's-fps', AUDIO_MODE: 's-audio-mode', AUDIO_BITRATE: 's-abitrate',
-  FINAL_VIDEO_MODE: 's-final-mode', FINAL_VIDEO_BITRATE: 's-final-bitrate',
+  AUDIO_TRACKS_MODE: 's-audio-tracks', MIX_TRACK: 's-mix-track',
+  FINAL_VIDEO_BITRATE: 's-final-bitrate',
   SILENCE_THRESHOLD: 's-sil-threshold',
   SILENCE_DURATION: 's-sil-duration', FREEZE_NOISE: 's-freeze-noise',
   FREEZE_DURATION: 's-freeze-duration', BUFFER_SECONDS: 's-buffer',
